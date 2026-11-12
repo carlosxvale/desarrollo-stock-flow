@@ -1,0 +1,12 @@
+.venv/
+.venv-1/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+!.env.example
+*.py[cod]
+*.db
+stockflow.db
+data/product-images/

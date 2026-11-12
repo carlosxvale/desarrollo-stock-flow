@@ -1,0 +1,1433 @@
+import hashlib
+import io
+import json
+import logging
+import secrets
+import smtplib
+import warnings
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from email.message import EmailMessage
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
+from PIL import Image, UnidentifiedImageError
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session, joinedload
+
+from stockflow.config import settings
+from stockflow.database import Base, get_db
+from stockflow.models import (
+    AppSettings,
+    AuditLog,
+    Category,
+    Customer,
+    Expense,
+    InventoryMovement,
+    Product,
+    Purchase,
+    PurchaseItem,
+    PurchaseReceipt,
+    Sale,
+    SaleItem,
+    SalesOrder,
+    SalesOrderItem,
+    Supplier,
+    User,
+)
+from stockflow.password_reset_mail import send_password_reset_email
+from stockflow.schemas import (
+    ApprovalIn,
+    AppSettingsIn,
+    CategoryIn,
+    CustomerIn,
+    ExpenseIn,
+    LoginInput,
+    MovementIn,
+    OrderIn,
+    PasswordResetConfirm,
+    PasswordResetRequest,
+    ProductIn,
+    PurchaseIn,
+    ReceiptIn,
+    RegisterInput,
+    SaleIn,
+    SupplierIn,
+    TokenOut,
+    UserOut,
+)
+from stockflow.security import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    require_admin,
+    verify_password,
+)
+
+app = FastAPI(title="STOCKFLOW API", version="0.1.0")
+logger = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+MAX_PRODUCT_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_PRODUCT_IMAGE_PIXELS = 25_000_000
+PRODUCT_IMAGE_SIZE = (1600, 1600)
+
+
+def audit(db: Session, user: User, action: str, entity: str, entity_id: int | None = None) -> None:
+    db.add(AuditLog(user_id=user.id, action=action, entity=entity, entity_id=entity_id))
+
+
+def smtp_is_configured() -> bool:
+    return bool(
+        settings.smtp_host
+        and settings.smtp_from_email
+        and bool(settings.smtp_username) == bool(settings.smtp_password)
+    )
+
+
+def send_notification_email(recipient: str, subject: str, body: str) -> None:
+    if not smtp_is_configured():
+        raise RuntimeError("El servidor SMTP no está configurado correctamente.")
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = settings.smtp_from_email
+    message["To"] = recipient
+    message.set_content(body)
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
+        smtp.ehlo()
+        if settings.smtp_starttls:
+            smtp.starttls()
+            smtp.ehlo()
+        if settings.smtp_username:
+            smtp.login(settings.smtp_username, settings.smtp_password)
+        smtp.send_message(message)
+
+
+def notify_stock_threshold(
+    db: Session, product: Product, previous_quantity: int, *, force: bool = False
+) -> None:
+    app_settings = db.get(AppSettings, 1)
+    if (
+        app_settings is None
+        or not app_settings.notify_low_stock
+        or not app_settings.notification_email
+    ):
+        return
+    threshold = app_settings.low_stock_threshold
+    if product.quantity > threshold or (not force and previous_quantity <= threshold):
+        return
+    try:
+        send_notification_email(
+            app_settings.notification_email,
+            f"Stock bajo: {product.name}",
+            f"{product.name} ({product.code}) tiene {product.quantity} unidades. "
+            f"El umbral configurado es {threshold}.",
+        )
+    except (OSError, RuntimeError, smtplib.SMTPException):
+        logger.exception("No se pudo enviar el aviso de stock bajo del producto %s", product.id)
+
+
+def notify_pending_account(db: Session, user: User) -> None:
+    app_settings = db.get(AppSettings, 1)
+    if (
+        app_settings is None
+        or not app_settings.notify_pending_users
+        or not app_settings.notification_email
+    ):
+        return
+    try:
+        send_notification_email(
+            app_settings.notification_email,
+            f"Nueva solicitud de acceso a {app_settings.company_name}",
+            f"{user.full_name} ({user.email}) solicitó acceso. "
+            "Revisa la solicitud en Usuarios y permisos.",
+        )
+    except (OSError, RuntimeError, smtplib.SMTPException):
+        logger.exception("No se pudo notificar la nueva solicitud de usuario %s", user.id)
+
+
+def get_app_settings(db: Session) -> AppSettings:
+    app_settings = db.get(AppSettings, 1)
+    if app_settings is None:
+        app_settings = AppSettings(id=1)
+        db.add(app_settings)
+        db.commit()
+        db.refresh(app_settings)
+    return app_settings
+
+
+def app_settings_response(app_settings: AppSettings) -> dict:
+    return {
+        "company_name": app_settings.company_name,
+        "tax_id": app_settings.tax_id,
+        "phone": app_settings.phone,
+        "email": app_settings.email,
+        "address": app_settings.address,
+        "low_stock_threshold": app_settings.low_stock_threshold,
+        "notification_email": app_settings.notification_email,
+        "notify_low_stock": app_settings.notify_low_stock,
+        "notify_pending_users": app_settings.notify_pending_users,
+        "smtp_configured": smtp_is_configured(),
+        "smtp_host": settings.smtp_host or None,
+        "smtp_port": settings.smtp_port,
+        "smtp_starttls": settings.smtp_starttls,
+        "jwt_expire_minutes": settings.jwt_expire_minutes,
+        "password_reset_expire_minutes": settings.password_reset_expire_minutes,
+        "password_reset_cooldown_seconds": settings.password_reset_cooldown_seconds,
+    }
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/auth/register", response_model=UserOut, status_code=201)
+def register(payload: RegisterInput, db: Session = Depends(get_db)) -> User:
+    email = payload.email.lower()
+    existing_user_id = db.scalar(select(User.id).where(func.lower(User.email) == email))
+    if existing_user_id is not None:
+        raise HTTPException(status_code=409, detail="El correo ya está registrado")
+
+    user = User(
+        email=email,
+        full_name=payload.full_name,
+        password_hash=hash_password(payload.password),
+        status="PENDIENTE",
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        existing_user_id = db.scalar(select(User.id).where(func.lower(User.email) == email))
+        if existing_user_id is not None:
+            raise HTTPException(status_code=409, detail="El correo ya está registrado") from None
+
+        original_error = error.orig
+        diagnostic = getattr(original_error, "diag", None)
+        logger.error(
+            "Falló el registro de una solicitud de acceso "
+            "(database_error=%s, sqlstate=%s, constraint=%s)",
+            type(original_error).__name__,
+            getattr(original_error, "sqlstate", None),
+            getattr(diagnostic, "constraint_name", None),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "No se pudo registrar la solicitud. Intenta de nuevo o "
+                "contacta al administrador."
+            ),
+        ) from None
+    db.refresh(user)
+    notify_pending_account(db, user)
+    return user
+
+
+@app.post("/auth/login", response_model=TokenOut)
+def login(payload: LoginInput, db: Session = Depends(get_db)) -> dict:
+    user = db.scalar(select(User).where(User.email == payload.email.lower()))
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos")
+    if user.status != "APROBADA" or not user.active:
+        raise HTTPException(status_code=403, detail="La cuenta está pendiente o suspendida")
+    return {"access_token": create_access_token(user), "user": user}
+
+
+@app.post("/auth/password-reset/request")
+def request_password_reset(
+    payload: PasswordResetRequest, db: Session = Depends(get_db)
+) -> dict[str, str]:
+    if not settings.smtp_host or not settings.smtp_from_email:
+        raise HTTPException(
+            status_code=503,
+            detail="La recuperación por correo no está configurada. Contacta al administrador.",
+        )
+    if bool(settings.smtp_username) != bool(settings.smtp_password):
+        raise HTTPException(
+            status_code=503,
+            detail="La configuración SMTP está incompleta. Contacta al administrador.",
+        )
+
+    user = db.scalar(
+        select(User).where(User.email == payload.email.lower()).with_for_update()
+    )
+    if user is not None and user.active and user.status == "APROBADA":
+        now = datetime.now(UTC)
+        last_request = user.password_reset_requested_at
+        if last_request is not None and last_request.tzinfo is None:
+            last_request = last_request.replace(tzinfo=UTC)
+        cooldown_elapsed = last_request is None or (
+            now - last_request
+        ).total_seconds() >= settings.password_reset_cooldown_seconds
+        if cooldown_elapsed:
+            token = secrets.token_urlsafe(32)
+            user.password_reset_token_hash = hashlib.sha256(token.encode()).hexdigest()
+            user.password_reset_expires_at = now + timedelta(
+                minutes=settings.password_reset_expire_minutes
+            )
+            user.password_reset_requested_at = now
+            db.commit()
+            try:
+                send_password_reset_email(user.email, token)
+            except (OSError, RuntimeError, smtplib.SMTPException) as error:
+                user.password_reset_token_hash = None
+                user.password_reset_expires_at = None
+                user.password_reset_requested_at = None
+                db.commit()
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "No se pudo enviar el correo. Intenta más tarde o contacta al "
+                        "administrador."
+                    ),
+                ) from error
+
+    return {
+        "message": "Si existe una cuenta activa con ese correo, recibirás instrucciones para "
+        "restablecer tu contraseña."
+    }
+
+
+@app.post("/auth/password-reset/confirm")
+def confirm_password_reset(
+    payload: PasswordResetConfirm, db: Session = Depends(get_db)
+) -> dict[str, str]:
+    token_hash = hashlib.sha256(payload.token.encode()).hexdigest()
+    result = db.execute(
+        update(User)
+        .where(
+            User.password_reset_token_hash == token_hash,
+            User.password_reset_expires_at > datetime.now(UTC),
+            User.active.is_(True),
+            User.status == "APROBADA",
+        )
+        .values(
+            password_hash=hash_password(payload.password),
+            password_reset_token_hash=None,
+            password_reset_expires_at=None,
+            password_reset_requested_at=None,
+        )
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=400, detail="El enlace no es válido o ya venció. Solicita uno nuevo."
+        )
+    db.commit()
+    return {"message": "Contraseña actualizada. Ya puedes iniciar sesión."}
+
+
+@app.get("/auth/me", response_model=UserOut)
+def me(user: User = Depends(get_current_user)) -> User:
+    return user
+
+
+@app.get("/auth/requests", response_model=list[UserOut])
+def pending_users(_: User = Depends(require_admin), db: Session = Depends(get_db)) -> list[User]:
+    return list(db.scalars(select(User).where(User.status == "PENDIENTE").order_by(User.id)))
+
+
+@app.post("/auth/requests/{user_id}/approve", response_model=UserOut)
+def approve_user(
+    user_id: int,
+    payload: ApprovalIn,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> User:
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+    user.status = "APROBADA"
+    user.role = payload.role
+    audit(db, admin, "APROBAR_USUARIO", "users", user.id)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.post("/auth/requests/{user_id}/reject", status_code=204)
+def reject_user(
+    user_id: int, admin: User = Depends(require_admin), db: Session = Depends(get_db)
+) -> None:
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+    user.status = "RECHAZADA"
+    audit(db, admin, "RECHAZAR_USUARIO", "users", user.id)
+    db.commit()
+
+
+@app.get("/users", response_model=list[UserOut])
+def list_users(_: User = Depends(require_admin), db: Session = Depends(get_db)) -> list[User]:
+    return list(db.scalars(select(User).order_by(User.id.desc())))
+
+
+@app.get("/settings")
+def read_settings(
+    _: User = Depends(require_admin), db: Session = Depends(get_db)
+) -> dict:
+    return app_settings_response(get_app_settings(db))
+
+
+@app.put("/settings")
+def update_settings(
+    payload: AppSettingsIn,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    if payload.notify_low_stock or payload.notify_pending_users:
+        if not payload.notification_email:
+            raise HTTPException(
+                status_code=422,
+                detail="Configura un correo destinatario para activar las notificaciones.",
+            )
+        if not smtp_is_configured():
+            raise HTTPException(
+                status_code=503,
+                detail="Configura SMTP en el entorno de la API antes de activar notificaciones.",
+            )
+    app_settings = get_app_settings(db)
+    for key, value in payload.model_dump().items():
+        setattr(app_settings, key, value)
+    audit(db, admin, "ACTUALIZAR", "app_settings", app_settings.id)
+    db.commit()
+    db.refresh(app_settings)
+    return app_settings_response(app_settings)
+
+
+@app.get("/settings/backup")
+def download_backup(
+    admin: User = Depends(require_admin), db: Session = Depends(get_db)
+) -> Response:
+    db.add(AuditLog(user_id=admin.id, action="DESCARGAR_RESPALDO", entity="database"))
+    db.commit()
+    tables = {}
+    connection = db.connection()
+    for table in Base.metadata.sorted_tables:
+        rows = connection.execute(table.select()).mappings()
+        tables[table.name] = [dict(row) for row in rows]
+    content = json.dumps(
+        {
+            "format": "stockflow-json-backup-v1",
+            "generated_at": datetime.now(UTC).isoformat(),
+            "tables": tables,
+        },
+        ensure_ascii=False,
+        default=str,
+        separators=(",", ":"),
+    )
+    filename = f"stockflow-backup-{datetime.now(UTC):%Y%m%d-%H%M%S}.json"
+    return Response(
+        content=content,
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.patch("/users/{user_id}/status", response_model=UserOut)
+def set_user_status(
+    user_id: int,
+    active: bool,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> User:
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    if user.id == admin.id and not active:
+        raise HTTPException(status_code=400, detail="No puede suspender su propia cuenta")
+    user.active = active
+    audit(db, admin, "ACTUALIZAR_ESTADO_USUARIO", "users", user.id)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.get("/categories")
+def list_categories(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list:
+    rows = db.execute(
+        select(Category, func.count(Product.id))
+        .outerjoin(Product, Product.category_id == Category.id)
+        .group_by(Category.id)
+        .order_by(Category.name)
+    )
+    return [
+        {
+            "id": c.id,
+            "name": c.name,
+            "description": c.description,
+            "active": c.active,
+            "products": n,
+        }
+        for c, n in rows
+    ]
+
+
+@app.post("/categories", status_code=201, response_model=None)
+def create_category(
+    payload: CategoryIn, user: User = Depends(require_admin), db: Session = Depends(get_db)
+) -> Category:
+    return create_record(db, user, Category(**payload.model_dump()), "categories")
+
+
+@app.put("/categories/{record_id}", response_model=None)
+def update_category(
+    record_id: int,
+    payload: CategoryIn,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> Category:
+    return update_record(db, user, Category, record_id, payload.model_dump(), "categories")
+
+
+@app.get("/suppliers", response_model=None)
+def list_suppliers(
+    _: User = Depends(get_current_user), db: Session = Depends(get_db)
+) -> list[Supplier]:
+    return list(db.scalars(select(Supplier).order_by(Supplier.name)))
+
+
+@app.post("/suppliers", status_code=201, response_model=None)
+def create_supplier(
+    payload: SupplierIn, user: User = Depends(require_admin), db: Session = Depends(get_db)
+) -> Supplier:
+    return create_record(db, user, Supplier(**payload.model_dump()), "suppliers")
+
+
+@app.put("/suppliers/{record_id}", response_model=None)
+def update_supplier(
+    record_id: int,
+    payload: SupplierIn,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> Supplier:
+    return update_record(db, user, Supplier, record_id, payload.model_dump(), "suppliers")
+
+
+@app.get("/customers", response_model=None)
+def list_customers(
+    _: User = Depends(get_current_user), db: Session = Depends(get_db)
+) -> list[Customer]:
+    return list(db.scalars(select(Customer).order_by(Customer.name)))
+
+
+@app.post("/customers", status_code=201, response_model=None)
+def create_customer(
+    payload: CustomerIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+) -> Customer:
+    return create_record(db, user, Customer(**payload.model_dump()), "customers")
+
+
+@app.put("/customers/{record_id}", response_model=None)
+def update_customer(
+    record_id: int,
+    payload: CustomerIn,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> Customer:
+    return update_record(db, user, Customer, record_id, payload.model_dump(), "customers")
+
+
+def create_record(db: Session, user: User, record: object, entity: str):
+    db.add(record)
+    try:
+        db.flush()
+        audit(db, user, "CREAR", entity, record.id)
+        db.commit()
+        db.refresh(record)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="Ya existe un registro con esos datos"
+        ) from None
+    return record
+
+
+def update_record(db: Session, user: User, model: type, record_id: int, data: dict, entity: str):
+    record = db.get(model, record_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Registro no encontrado")
+    for key, value in data.items():
+        setattr(record, key, value)
+    audit(db, user, "ACTUALIZAR", entity, record_id)
+    try:
+        db.commit()
+        db.refresh(record)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="Ya existe un registro con esos datos"
+        ) from None
+    return record
+
+
+@app.get("/products")
+def list_products(
+    q: str | None = None,
+    category_id: int | None = None,
+    supplier_id: int | None = None,
+    active: bool | None = None,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    query = select(Product).options(joinedload(Product.category), joinedload(Product.supplier))
+    if q:
+        query = query.where((Product.name.ilike(f"%{q}%")) | (Product.code.ilike(f"%{q}%")))
+    if category_id is not None:
+        query = query.where(Product.category_id == category_id)
+    if supplier_id is not None:
+        query = query.where(Product.supplier_id == supplier_id)
+    if active is not None:
+        query = query.where(Product.active == active)
+    return [
+        {
+            "id": p.id,
+            "code": p.code,
+            "name": p.name,
+            "description": p.description,
+            "category_id": p.category_id,
+            "category": p.category.name if p.category else None,
+            "supplier_id": p.supplier_id,
+            "supplier": p.supplier.name if p.supplier else None,
+            "quantity": p.quantity,
+            "minimum_stock": p.minimum_stock,
+            "unit_cost": p.unit_cost,
+            "sale_price": p.sale_price,
+            "active": p.active,
+            "image_available": p.image_filename is not None,
+            "stock_status": "AGOTADO"
+            if p.quantity == 0
+            else ("STOCK BAJO" if p.quantity <= p.minimum_stock else "DISPONIBLE"),
+        }
+        for p in db.scalars(query.order_by(Product.name))
+    ]
+
+
+def product_image_directory() -> Path:
+    directory = Path(settings.product_image_dir)
+    return directory if directory.is_absolute() else PROJECT_ROOT / directory
+
+
+@app.post("/products/{product_id}/image", status_code=201)
+async def upload_product_image(
+    product_id: int,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, int | bool]:
+    product = db.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status_code=404, detail="Producto no encontrado")
+
+    content = bytearray()
+    async for chunk in request.stream():
+        content.extend(chunk)
+        if len(content) > MAX_PRODUCT_IMAGE_BYTES:
+            raise HTTPException(
+                status_code=413, detail="La imagen no puede superar los 5 MB"
+            )
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            image = Image.open(io.BytesIO(content))
+            if image.format not in {"JPEG", "PNG", "WEBP"}:
+                raise HTTPException(
+                    status_code=415, detail="Usa una imagen JPG, PNG o WebP"
+                )
+            if image.width * image.height > MAX_PRODUCT_IMAGE_PIXELS:
+                raise HTTPException(
+                    status_code=413, detail="La imagen excede el máximo de 25 megapíxeles"
+                )
+            image.verify()
+            image = Image.open(io.BytesIO(content))
+            image.load()
+            image.thumbnail(PRODUCT_IMAGE_SIZE, Image.Resampling.LANCZOS)
+            image = image.convert(
+                "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
+            )
+            output = io.BytesIO()
+            image.save(output, format="WEBP", quality=85, method=6)
+            normalized_image = output.getvalue()
+    except HTTPException:
+        raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        UnidentifiedImageError,
+    ) as error:
+        raise HTTPException(status_code=422, detail="El archivo no es una imagen válida") from error
+
+    directory = product_image_directory()
+    filename = f"{uuid4().hex}.webp"
+    image_path = directory / filename
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        image_path.write_bytes(normalized_image)
+    except OSError as error:
+        logger.exception("No se pudo guardar la imagen del producto %s", product_id)
+        raise HTTPException(status_code=500, detail="No se pudo guardar la imagen") from error
+
+    previous_filename = product.image_filename
+    product.image_filename = filename
+    try:
+        audit(db, admin, "ACTUALIZAR_IMAGEN", "products", product.id)
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        try:
+            image_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("No se pudo limpiar la imagen temporal del producto %s", product_id)
+        logger.exception("No se pudo guardar la referencia de imagen del producto %s", product_id)
+        raise HTTPException(status_code=500, detail="No se pudo guardar la imagen") from error
+
+    if previous_filename:
+        previous_path = directory / previous_filename
+        try:
+            previous_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("No se pudo eliminar la imagen anterior del producto %s", product_id)
+    return {"product_id": product.id, "image_available": True}
+
+
+@app.get("/products/{product_id}/image")
+def get_product_image(
+    product_id: int,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    product = db.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status_code=404, detail="Producto no encontrado")
+    if not product.image_filename:
+        raise HTTPException(status_code=404, detail="El producto no tiene imagen")
+
+    directory = product_image_directory().resolve()
+    image_path = (directory / product.image_filename).resolve()
+    if image_path.parent != directory or image_path.suffix != ".webp":
+        logger.error("La referencia de imagen del producto %s no es válida", product_id)
+        raise HTTPException(status_code=404, detail="Imagen no encontrada")
+    if not image_path.is_file():
+        logger.error("No se encontró el archivo de imagen del producto %s", product_id)
+        raise HTTPException(status_code=404, detail="Imagen no encontrada")
+    return FileResponse(
+        image_path,
+        media_type="image/webp",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.post("/products", status_code=201, response_model=None)
+def create_product(
+    payload: ProductIn, user: User = Depends(require_admin), db: Session = Depends(get_db)
+) -> Product:
+    if payload.category_id is not None and db.get(Category, payload.category_id) is None:
+        raise HTTPException(status_code=404, detail="Categoría no encontrada")
+    if payload.supplier_id is not None and db.get(Supplier, payload.supplier_id) is None:
+        raise HTTPException(status_code=404, detail="Proveedor no encontrado")
+
+    data = payload.model_dump()
+    initial_quantity = data.pop("quantity")
+    product = Product(**data, quantity=0)
+    db.add(product)
+    try:
+        db.flush()
+        if initial_quantity:
+            product.quantity = initial_quantity
+            db.add(
+                InventoryMovement(
+                    product_id=product.id,
+                    movement_type="ENTRADA",
+                    quantity=initial_quantity,
+                    reason="Existencia inicial",
+                    user_id=user.id,
+                )
+            )
+        audit(db, user, "CREAR", "products", product.id)
+        db.commit()
+        db.refresh(product)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="El código de producto ya existe") from None
+    notify_stock_threshold(db, product, 0, force=True)
+    return product
+
+
+@app.put("/products/{product_id}", response_model=None)
+def update_product(
+    product_id: int,
+    payload: ProductIn,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> Product:
+    product = db.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status_code=404, detail="Producto no encontrado")
+    if payload.category_id is not None and db.get(Category, payload.category_id) is None:
+        raise HTTPException(status_code=404, detail="Categoría no encontrada")
+    if payload.supplier_id is not None and db.get(Supplier, payload.supplier_id) is None:
+        raise HTTPException(status_code=404, detail="Proveedor no encontrado")
+    if not payload.active and product.quantity > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Ajusta las existencias a cero antes de retirar el producto del inventario.",
+        )
+
+    data = payload.model_dump(exclude={"quantity"})
+    for key, value in data.items():
+        setattr(product, key, value)
+    audit(db, user, "ACTUALIZAR", "products", product.id)
+    try:
+        db.commit()
+        db.refresh(product)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="El código de producto ya existe") from None
+    return product
+
+
+@app.delete("/products/{product_id}", status_code=204)
+def archive_product(
+    product_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> None:
+    product = db.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status_code=404, detail="Producto no encontrado")
+    if product.quantity > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Ajusta las existencias a cero antes de retirar el producto del inventario.",
+        )
+    product.active = False
+    audit(db, admin, "RETIRAR", "products", product.id)
+    db.commit()
+
+
+@app.post("/inventory/movements", status_code=201, response_model=None)
+def create_movement(
+    payload: MovementIn,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> InventoryMovement:
+    product = db.scalar(select(Product).where(Product.id == payload.product_id).with_for_update())
+    if product is None or not product.active:
+        raise HTTPException(status_code=404, detail="Producto no encontrado o inactivo")
+    if payload.movement_type == "AJUSTE":
+        difference = payload.quantity - product.quantity
+        if difference == 0:
+            raise HTTPException(status_code=400, detail="La existencia ya coincide con el ajuste")
+        movement_quantity = difference
+    else:
+        movement_quantity = (
+            payload.quantity if payload.movement_type == "ENTRADA" else -payload.quantity
+        )
+    if product.quantity + movement_quantity < 0:
+        raise HTTPException(status_code=409, detail="Existencias insuficientes")
+    previous_quantity = product.quantity
+    product.quantity += movement_quantity
+    movement = InventoryMovement(
+        product_id=product.id,
+        movement_type=payload.movement_type,
+        quantity=movement_quantity,
+        reason=payload.reason,
+        user_id=user.id,
+    )
+    db.add(movement)
+    audit(db, user, payload.movement_type, "products", product.id)
+    db.commit()
+    db.refresh(movement)
+    if movement_quantity < 0:
+        notify_stock_threshold(db, product, previous_quantity)
+    return movement
+
+
+@app.get("/inventory/movements")
+def list_movements(
+    product_id: int | None = None,
+    movement_type: str | None = None,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    query = select(InventoryMovement).options(
+        joinedload(InventoryMovement.product), joinedload(InventoryMovement.user)
+    )
+    if product_id is not None:
+        query = query.where(InventoryMovement.product_id == product_id)
+    if movement_type:
+        query = query.where(InventoryMovement.movement_type == movement_type)
+    return [
+        {
+            "id": m.id,
+            "product": m.product.name,
+            "product_id": m.product_id,
+            "type": m.movement_type,
+            "quantity": m.quantity,
+            "reason": m.reason,
+            "user": m.user.full_name if m.user else "Sistema",
+            "created_at": m.created_at,
+        }
+        for m in db.scalars(query.order_by(InventoryMovement.created_at.desc()).limit(500))
+    ]
+
+
+@app.post("/sales", status_code=201)
+def create_sale(
+    payload: SaleIn,
+    idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    if payload.customer_id is not None and not db.get(Customer, payload.customer_id):
+        raise HTTPException(status_code=404, detail="Cliente no encontrado")
+    if payload.discount < 0:
+        raise HTTPException(status_code=422, detail="El descuento no puede ser negativo")
+    existing = db.scalar(select(Sale).where(Sale.idempotency_key == idempotency_key))
+    if existing:
+        return sale_response(existing)
+
+    quantities: dict[int, int] = defaultdict(int)
+    for line in payload.items:
+        quantities[line.product_id] += line.quantity
+    products = list(
+        db.scalars(
+            select(Product)
+            .where(Product.id.in_(sorted(quantities)), Product.active.is_(True))
+            .order_by(Product.id)
+            .with_for_update()
+        )
+    )
+    if len(products) != len(quantities):
+        raise HTTPException(
+            status_code=404, detail="Uno o más productos no existen o están inactivos"
+        )
+    by_id = {p.id: p for p in products}
+    previous_quantities = {product_id: product.quantity for product_id, product in by_id.items()}
+    for product_id, quantity in quantities.items():
+        if by_id[product_id].quantity < quantity:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Existencias insuficientes para {by_id[product_id].name}",
+            )
+    subtotal = sum(
+        (by_id[item.product_id].sale_price * item.quantity for item in payload.items),
+        Decimal("0"),
+    )
+    if payload.discount > subtotal:
+        raise HTTPException(status_code=422, detail="El descuento supera el subtotal")
+
+    sale = Sale(
+        customer_id=payload.customer_id,
+        user_id=user.id,
+        payment_method=payload.payment_method,
+        subtotal=subtotal,
+        discount=payload.discount,
+        total=subtotal - payload.discount,
+        notes=payload.notes,
+        idempotency_key=idempotency_key,
+    )
+    db.add(sale)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        previous = db.scalar(select(Sale).where(Sale.idempotency_key == idempotency_key))
+        if previous:
+            return sale_response(previous)
+        raise HTTPException(status_code=409, detail="No fue posible confirmar la venta") from None
+    for product_id, quantity in quantities.items():
+        product = by_id[product_id]
+        product.quantity -= quantity
+        db.add(
+            SaleItem(
+                sale_id=sale.id,
+                product_id=product.id,
+                quantity=quantity,
+                unit_price=product.sale_price,
+                unit_cost=product.unit_cost,
+            )
+        )
+        db.add(
+            InventoryMovement(
+                product_id=product.id,
+                movement_type="SALIDA",
+                quantity=-quantity,
+                reason=f"Venta #{sale.id}",
+                user_id=user.id,
+            )
+        )
+    audit(db, user, "CONFIRMAR", "sales", sale.id)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        previous = db.scalar(select(Sale).where(Sale.idempotency_key == idempotency_key))
+        if previous:
+            return sale_response(previous)
+        raise HTTPException(status_code=409, detail="No fue posible confirmar la venta") from None
+    db.refresh(sale)
+    for product_id, previous_quantity in previous_quantities.items():
+        notify_stock_threshold(db, by_id[product_id], previous_quantity)
+    return sale_response(sale)
+
+
+def sale_response(sale: Sale) -> dict:
+    return {
+        "id": sale.id,
+        "status": sale.status,
+        "subtotal": sale.subtotal,
+        "discount": sale.discount,
+        "total": sale.total,
+        "payment_method": sale.payment_method,
+        "created_at": sale.created_at,
+    }
+
+
+@app.get("/sales")
+def list_sales(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict]:
+    sales = db.scalars(
+        select(Sale)
+        .options(
+            joinedload(Sale.customer),
+            joinedload(Sale.items).joinedload(SaleItem.product),
+        )
+        .order_by(Sale.created_at.desc())
+        .limit(500)
+    ).unique()
+    return [sale_invoice_response(sale) for sale in sales]
+
+
+def sale_invoice_response(sale: Sale) -> dict:
+    return {
+        **sale_response(sale),
+        "customer": sale.customer.name if sale.customer else "Venta mostrador",
+        "items": [
+            {
+                "product": item.product.name,
+                "code": item.product.code,
+                "quantity": item.quantity,
+                "unit_price": item.unit_price,
+                "subtotal": item.unit_price * item.quantity,
+            }
+            for item in sale.items
+        ],
+    }
+
+
+@app.get("/sales/{sale_id}")
+def get_sale(
+    sale_id: int, _: User = Depends(get_current_user), db: Session = Depends(get_db)
+) -> dict:
+    sale = db.scalar(
+        select(Sale)
+        .where(Sale.id == sale_id)
+        .options(joinedload(Sale.items).joinedload(SaleItem.product))
+    )
+    if sale is None:
+        raise HTTPException(status_code=404, detail="Venta no encontrada")
+    return sale_invoice_response(sale)
+
+
+@app.post("/purchases", status_code=201, response_model=None)
+def create_purchase(
+    payload: PurchaseIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Purchase:
+    if not db.get(Supplier, payload.supplier_id):
+        raise HTTPException(status_code=404, detail="Proveedor no encontrado")
+    product_ids = {line.product_id for line in payload.items}
+    if len(product_ids) != len(payload.items):
+        raise HTTPException(status_code=422, detail="No repita productos en la misma compra")
+    products = {
+        p.id: p
+        for p in db.scalars(
+            select(Product).where(Product.id.in_(product_ids), Product.active.is_(True))
+        )
+    }
+    if len(products) != len(product_ids):
+        raise HTTPException(status_code=404, detail="Producto no encontrado o inactivo")
+    total = sum((line.unit_cost * line.quantity for line in payload.items), Decimal("0"))
+    purchase = Purchase(
+        supplier_id=payload.supplier_id,
+        user_id=user.id,
+        invoice_number=payload.invoice_number,
+        notes=payload.notes,
+        total=total,
+    )
+    purchase.items = [
+        PurchaseItem(
+            product_id=line.product_id,
+            quantity=line.quantity,
+            unit_cost=line.unit_cost,
+        )
+        for line in payload.items
+    ]
+    db.add(purchase)
+    db.flush()
+    audit(db, user, "CREAR", "purchases", purchase.id)
+    db.commit()
+    db.refresh(purchase)
+    return purchase
+
+
+@app.get("/purchases")
+def list_purchases(
+    _: User = Depends(get_current_user), db: Session = Depends(get_db)
+) -> list[dict]:
+    return [
+        {
+            "id": p.id,
+            "supplier_id": p.supplier_id,
+            "invoice_number": p.invoice_number,
+            "status": p.status,
+            "total": p.total,
+            "created_at": p.created_at,
+        }
+        for p in db.scalars(select(Purchase).order_by(Purchase.created_at.desc()).limit(500))
+    ]
+
+
+@app.post("/purchases/{purchase_id}/receive")
+def receive_purchase(
+    purchase_id: int,
+    payload: ReceiptIn,
+    idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=100),
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    previous_receipt = db.scalar(
+        select(PurchaseReceipt).where(PurchaseReceipt.idempotency_key == idempotency_key)
+    )
+    if previous_receipt:
+        existing_purchase = db.get(Purchase, previous_receipt.purchase_id)
+        return {"id": previous_receipt.purchase_id, "status": existing_purchase.status}
+    purchase = db.scalar(
+        select(Purchase)
+        .where(Purchase.id == purchase_id)
+        .options(joinedload(Purchase.items))
+        .with_for_update()
+    )
+    if purchase is None:
+        raise HTTPException(status_code=404, detail="Compra no encontrada")
+    items = {item.id: item for item in purchase.items}
+    quantities: dict[int, int] = defaultdict(int)
+    for receipt in payload.items:
+        quantities[receipt.item_id] += receipt.quantity
+    for item_id, quantity in quantities.items():
+        item = items.get(item_id)
+        if item is None or item.purchase_id != purchase.id:
+            raise HTTPException(status_code=404, detail="Detalle de compra no encontrado")
+        if item.received_quantity + quantity > item.quantity:
+            raise HTTPException(status_code=409, detail="La recepción supera la cantidad pendiente")
+    db.add(
+        PurchaseReceipt(
+            purchase_id=purchase.id,
+            user_id=user.id,
+            idempotency_key=idempotency_key,
+        )
+    )
+    for item_id, quantity in quantities.items():
+        item = items[item_id]
+        product = db.scalar(select(Product).where(Product.id == item.product_id).with_for_update())
+        if product is None:
+            raise HTTPException(status_code=404, detail="Producto de la compra no encontrado")
+        item.received_quantity += quantity
+        product.quantity += quantity
+        product.unit_cost = item.unit_cost
+        db.add(
+            InventoryMovement(
+                product_id=product.id,
+                movement_type="ENTRADA",
+                quantity=quantity,
+                reason=f"Recepción de compra #{purchase.id}",
+                user_id=user.id,
+            )
+        )
+    purchase.status = (
+        "RECIBIDA"
+        if all(item.received_quantity == item.quantity for item in purchase.items)
+        else "PARCIAL"
+    )
+    audit(db, user, "RECIBIR", "purchases", purchase.id)
+    db.commit()
+    return {"id": purchase.id, "status": purchase.status}
+
+
+@app.get("/purchases/{purchase_id}")
+def get_purchase(
+    purchase_id: int, _: User = Depends(get_current_user), db: Session = Depends(get_db)
+) -> dict:
+    purchase = db.scalar(
+        select(Purchase)
+        .where(Purchase.id == purchase_id)
+        .options(joinedload(Purchase.items).joinedload(PurchaseItem.product))
+    )
+    if purchase is None:
+        raise HTTPException(status_code=404, detail="Compra no encontrada")
+    supplier = db.get(Supplier, purchase.supplier_id)
+    return {
+        "id": purchase.id,
+        "supplier": supplier.name if supplier else "Proveedor",
+        "invoice_number": purchase.invoice_number,
+        "status": purchase.status,
+        "total": purchase.total,
+        "created_at": purchase.created_at,
+        "items": [
+            {
+                "id": item.id,
+                "product": item.product.name,
+                "quantity": item.quantity,
+                "received_quantity": item.received_quantity,
+                "pending_quantity": item.quantity - item.received_quantity,
+                "unit_cost": item.unit_cost,
+            }
+            for item in purchase.items
+        ],
+    }
+
+
+@app.post("/orders", status_code=201)
+def create_order(
+    payload: OrderIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    if payload.customer_id is not None and db.get(Customer, payload.customer_id) is None:
+        raise HTTPException(status_code=404, detail="Cliente no encontrado")
+
+    quantities: dict[int, int] = defaultdict(int)
+    for line in payload.items:
+        quantities[line.product_id] += line.quantity
+    products = list(
+        db.scalars(select(Product).where(Product.id.in_(quantities), Product.active.is_(True)))
+    )
+    if len(products) != len(quantities):
+        raise HTTPException(
+            status_code=404, detail="Uno o más productos no existen o están inactivos"
+        )
+    order = SalesOrder(customer_id=payload.customer_id, user_id=user.id, notes=payload.notes)
+    order.items = [
+        SalesOrderItem(product_id=product_id, quantity=quantity)
+        for product_id, quantity in quantities.items()
+    ]
+    db.add(order)
+    db.flush()
+    audit(db, user, "CREAR", "orders", order.id)
+    db.commit()
+    return {
+        "id": order.id,
+        "status": order.status,
+        "availability": [
+            {
+                "product_id": product.id,
+                "product": product.name,
+                "requested": quantities[product.id],
+                "available": product.quantity,
+                "sufficient": product.quantity >= quantities[product.id],
+            }
+            for product in products
+        ],
+    }
+
+
+@app.get("/orders")
+def list_orders(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict]:
+    orders = db.scalars(
+        select(SalesOrder)
+        .options(joinedload(SalesOrder.items))
+        .order_by(SalesOrder.created_at.desc())
+    )
+    return [
+        {
+            "id": order.id,
+            "customer_id": order.customer_id,
+            "status": order.status,
+            "items": len(order.items),
+            "created_at": order.created_at,
+        }
+        for order in orders
+    ]
+
+
+@app.patch("/orders/{order_id}/status")
+def update_order_status(
+    order_id: int,
+    new_status: str = Query(pattern="^(PENDIENTE|CONFIRMADO|EN_PREPARACION|COMPLETADO|CANCELADO)$"),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    order = db.get(SalesOrder, order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Pedido no encontrado")
+    order.status = new_status
+    audit(db, user, "ACTUALIZAR_ESTADO", "orders", order.id)
+    db.commit()
+    return {"id": order.id, "status": order.status}
+
+
+@app.post("/sales/{sale_id}/cancel")
+def cancel_sale(
+    sale_id: int, user: User = Depends(require_admin), db: Session = Depends(get_db)
+) -> dict:
+    sale = db.scalar(
+        select(Sale).where(Sale.id == sale_id).options(joinedload(Sale.items)).with_for_update()
+    )
+    if sale is None:
+        raise HTTPException(status_code=404, detail="Venta no encontrada")
+    if sale.status != "CONFIRMADA":
+        raise HTTPException(status_code=409, detail="La venta ya fue cancelada")
+    for item in sale.items:
+        product = db.scalar(select(Product).where(Product.id == item.product_id).with_for_update())
+        if product is None:
+            raise HTTPException(status_code=404, detail="Producto no encontrado")
+        product.quantity += item.quantity
+        db.add(
+            InventoryMovement(
+                product_id=product.id,
+                movement_type="ENTRADA",
+                quantity=item.quantity,
+                reason=f"Reversión de venta #{sale.id}",
+                user_id=user.id,
+            )
+        )
+    sale.status = "CANCELADA"
+    audit(db, user, "CANCELAR", "sales", sale.id)
+    db.commit()
+    return sale_response(sale)
+
+
+@app.get("/expenses", response_model=None)
+def list_expenses(
+    _: User = Depends(get_current_user), db: Session = Depends(get_db)
+) -> list[Expense]:
+    return list(db.scalars(select(Expense).order_by(Expense.created_at.desc()).limit(500)))
+
+
+@app.post("/expenses", status_code=201, response_model=None)
+def create_expense(
+    payload: ExpenseIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Expense:
+    expense = Expense(**payload.model_dump(), user_id=user.id)
+    return create_record(db, user, expense, "expenses")
+
+
+@app.get("/dashboard")
+def dashboard(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
+    now = datetime.now(UTC)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    products = list(db.scalars(select(Product).where(Product.active.is_(True))))
+    sales_today = db.scalar(
+        select(func.coalesce(func.sum(Sale.total), 0)).where(
+            Sale.status == "CONFIRMADA", Sale.created_at >= day_start
+        )
+    )
+    purchases_period = db.scalar(
+        select(func.coalesce(func.sum(Purchase.total), 0)).where(
+            Purchase.created_at >= now - timedelta(days=30)
+        )
+    )
+    sales_week = db.scalars(
+        select(Sale).where(Sale.status == "CONFIRMADA", Sale.created_at >= now - timedelta(days=7))
+    ).all()
+    sale_costs = db.scalar(
+        select(func.coalesce(func.sum(SaleItem.quantity * SaleItem.unit_cost), 0))
+        .join(Sale)
+        .where(Sale.status == "CONFIRMADA", Sale.created_at >= now - timedelta(days=7))
+    )
+    expenses = db.scalar(
+        select(func.coalesce(func.sum(Expense.amount), 0)).where(
+            Expense.created_at >= now - timedelta(days=7)
+        )
+    )
+    revenue_week = sum((sale.total for sale in sales_week), Decimal("0"))
+    return {
+        "total_products": len(products),
+        "inventory_value": sum((p.unit_cost * p.quantity for p in products), Decimal("0")),
+        "low_stock": sum(p.quantity > 0 and p.quantity <= p.minimum_stock for p in products),
+        "out_of_stock": sum(p.quantity == 0 for p in products),
+        "sales_today": sales_today,
+        "purchases_30_days": purchases_period,
+        "estimated_profit_7_days": revenue_week - Decimal(sale_costs or 0) - Decimal(expenses or 0),
+        "top_products": top_products(db),
+        "recent_movements": [
+            {
+                "product": m.product.name,
+                "type": m.movement_type,
+                "quantity": m.quantity,
+                "created_at": m.created_at,
+            }
+            for m in db.scalars(
+                select(InventoryMovement)
+                .options(joinedload(InventoryMovement.product))
+                .order_by(InventoryMovement.created_at.desc())
+                .limit(8)
+            )
+        ],
+    }
+
+
+def top_products(db: Session) -> list[dict]:
+    rows = db.execute(
+        select(Product.name, func.sum(SaleItem.quantity).label("units"))
+        .join(SaleItem, SaleItem.product_id == Product.id)
+        .join(Sale, Sale.id == SaleItem.sale_id)
+        .where(Sale.status == "CONFIRMADA")
+        .group_by(Product.id)
+        .order_by(func.sum(SaleItem.quantity).desc())
+        .limit(5)
+    )
+    return [{"product": name, "units": units} for name, units in rows]
+
+
+@app.get("/reports/summary")
+def report_summary(
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    start = start or datetime.now(UTC) - timedelta(days=30)
+    end = end or datetime.now(UTC)
+    sales = db.scalar(
+        select(func.coalesce(func.sum(Sale.total), 0)).where(
+            Sale.status == "CONFIRMADA", Sale.created_at >= start, Sale.created_at <= end
+        )
+    )
+    costs = db.scalar(
+        select(func.coalesce(func.sum(SaleItem.quantity * SaleItem.unit_cost), 0))
+        .join(Sale)
+        .where(Sale.status == "CONFIRMADA", Sale.created_at >= start, Sale.created_at <= end)
+    )
+    expenses = db.scalar(
+        select(func.coalesce(func.sum(Expense.amount), 0)).where(
+            Expense.created_at >= start, Expense.created_at <= end
+        )
+    )
+    report_sales = db.scalars(
+        select(Sale)
+        .where(
+            Sale.status == "CONFIRMADA",
+            Sale.created_at >= start,
+            Sale.created_at <= end,
+        )
+        .order_by(Sale.created_at.desc())
+    )
+    return {
+        "start": start,
+        "end": end,
+        "gross_revenue": sales,
+        "product_cost": costs,
+        "expenses": expenses,
+        "estimated_profit": Decimal(sales or 0) - Decimal(costs or 0) - Decimal(expenses or 0),
+        "sales": [sale_response(sale) for sale in report_sales],
+    }
