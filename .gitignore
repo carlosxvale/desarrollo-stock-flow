@@ -10,3 +10,4 @@ __pycache__/
 *.db
 stockflow.db
 data/product-images/
+data/profile-images/

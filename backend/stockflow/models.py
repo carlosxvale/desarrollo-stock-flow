@@ -27,6 +27,7 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(30), default="EMPLEADO")
     status: Mapped[str] = mapped_column(String(20), default="PENDIENTE")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    profile_image_filename: Mapped[str | None] = mapped_column(String(80), nullable=True)
     password_reset_token_hash: Mapped[str | None] = mapped_column(
         String(64), nullable=True, unique=True, index=True
     )
@@ -37,6 +38,10 @@ class User(Base):
         DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    @property
+    def profile_image_available(self) -> bool:
+        return self.profile_image_filename is not None
 
 
 class Category(Base):

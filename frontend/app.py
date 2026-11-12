@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import base64
+import copy
 import csv
 import io
 import json
 import os
+import time
 import uuid
 from datetime import datetime
 from decimal import Decimal
@@ -14,19 +17,22 @@ import streamlit as st
 from PIL import Image, ImageDraw
 
 API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
+API_GET_CACHE_TTL_SECONDS = 2.0
+API_BINARY_CACHE_TTL_SECONDS = 60.0
+API_GET_CACHE_MAX_ENTRIES = 128
 NAV = [
-    ("▦", "Dashboard"),
-    ("▤", "Inventario"),
-    ("▣", "Productos"),
-    ("▧", "Facturas"),
-    ("♙", "Proveedores"),
-    ("♧", "Clientes"),
-    ("⇧", "Compras"),
-    ("⇩", "Ventas"),
-    ("↔", "Movimientos de inventario"),
-    ("▥", "Reportes y estadísticas"),
-    ("⚙", "Usuarios y permisos"),
-    ("☷", "Configuración"),
+    (":material/dashboard:", "Dashboard"),
+    (":material/inventory_2:", "Inventario"),
+    (":material/category:", "Productos"),
+    (":material/receipt_long:", "Facturas"),
+    (":material/local_shipping:", "Proveedores"),
+    (":material/groups:", "Clientes"),
+    (":material/shopping_bag:", "Compras"),
+    (":material/point_of_sale:", "Ventas"),
+    (":material/swap_horiz:", "Movimientos de inventario"),
+    (":material/analytics:", "Reportes y estadísticas"),
+    (":material/manage_accounts:", "Usuarios y permisos"),
+    (":material/settings:", "Configuración"),
 ]
 
 st.set_page_config(page_title="StockFlow", page_icon="📦", layout="wide")
@@ -106,6 +112,17 @@ st.markdown(
       color:var(--ink); padding:.3rem .1rem 1rem; font-size:13px; }
     .avatar { display:grid; place-items:center; width:34px; height:34px; border-radius:50%;
       color:#1458b8; background:var(--blue-light); border:1px solid #dce9ff; font-weight:700; }
+    .st-key-open-profile-avatar button {
+      display:grid; place-items:center; width:36px; min-height:36px; padding:0;
+      border:1px solid #dce9ff; border-radius:50%; color:#1458b8;
+      background:var(--blue-light); font-weight:700;
+    }
+    .st-key-open-profile-avatar button:hover {
+      border-color:#9bbfff; color:#104b9e; background:#deebff;
+    }
+    .st-key-open-profile-avatar button:focus-visible {
+      outline:3px solid #7db4ff; outline-offset:2px;
+    }
     .profile-name { font-weight:650; }
     .profile-role { color:var(--muted); font-size:11px; margin-top:1px; }
     div[data-testid="stMetric"] {
@@ -399,6 +416,22 @@ def api_client() -> httpx.Client:
 
 def api(method: str, path: str, **kwargs):
     headers = kwargs.pop("headers", {})
+    method = method.upper()
+    cache_key = None
+    cache = None
+    if method == "GET":
+        cache_key = json.dumps([path, kwargs.get("params")], sort_keys=True, default=str)
+        cache = st.session_state.setdefault("api_get_cache", {})
+        now = time.monotonic()
+        expired_keys = [key for key, (expires_at, _) in cache.items() if expires_at <= now]
+        for key in expired_keys:
+            cache.pop(key, None)
+        cached_response = cache.get(cache_key)
+        if cached_response:
+            return copy.deepcopy(cached_response[1])
+    else:
+        st.session_state.pop("api_get_cache", None)
+        st.session_state.pop("api_binary_cache", None)
     token = st.session_state.get("token")
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -417,7 +450,15 @@ def api(method: str, path: str, **kwargs):
         return None
     if response.status_code == 204 or not response.content:
         return {}
-    return response.json()
+    result = response.json()
+    if cache is not None and cache_key is not None:
+        while len(cache) >= API_GET_CACHE_MAX_ENTRIES:
+            cache.pop(next(iter(cache)))
+        cache[cache_key] = (
+            time.monotonic() + API_GET_CACHE_TTL_SECONDS,
+            copy.deepcopy(result),
+        )
+    return result
 
 
 def api_error_message(response: httpx.Response) -> str:
@@ -439,10 +480,26 @@ def api_error_message(response: httpx.Response) -> str:
         ]
         if messages:
             return " ".join(messages)
-    return "No se pudo completar la solicitud. Intenta de nuevo."
+    if response.status_code >= 500:
+        return (
+            f"Error interno del servidor (HTTP {response.status_code}). "
+            "La solicitud no se completó; revisa los registros de la API."
+        )
+    return (
+        f"No se pudo completar la solicitud (HTTP {response.status_code}). "
+        "Verifica los datos e intenta de nuevo."
+    )
 
 
 def api_binary(path: str) -> bytes | None:
+    cache = st.session_state.setdefault("api_binary_cache", {})
+    now = time.monotonic()
+    expired_keys = [key for key, (expires_at, _) in cache.items() if expires_at <= now]
+    for key in expired_keys:
+        cache.pop(key, None)
+    cached_image = cache.get(path)
+    if cached_image:
+        return cached_image[1]
     headers = {}
     token = st.session_state.get("token")
     if token:
@@ -455,7 +512,11 @@ def api_binary(path: str) -> bytes | None:
     if response.is_error:
         st.error(api_error_message(response), icon=":material/error:")
         return None
-    return response.content
+    content = response.content
+    while len(cache) >= API_GET_CACHE_MAX_ENTRIES:
+        cache.pop(next(iter(cache)))
+    cache[path] = (time.monotonic() + API_BINARY_CACHE_TTL_SECONDS, content)
+    return content
 
 
 def set_login_action(action: str) -> None:
@@ -540,9 +601,9 @@ def login_view():
                 )
             if submitted:
                 if len(new_password) < 10:
-                    st.warning("La contraseña debe tener al menos 10 caracteres.")
+                    st.error("La contraseña debe tener al menos 10 caracteres.")
                 elif new_password != confirmation:
-                    st.warning("Las contraseñas no coinciden.")
+                    st.error("Las contraseñas no coinciden.")
                 else:
                     result = api(
                         "POST",
@@ -709,8 +770,57 @@ def money(value) -> str:
     return f"COP $ {colombian_format}"
 
 
+def current_search() -> str:
+    return str(st.session_state.get("page_search", "")).strip()
+
+
+def filter_search_results(
+    records: list[dict], query: str, keys: tuple[str, ...]
+) -> list[dict]:
+    needle = query.casefold().strip()
+    if not needle:
+        return records
+    matches = []
+    for record in records:
+        values = [
+            str(record.get(key) if record.get(key) is not None else "") for key in keys
+        ]
+        if "invoice_number" in keys and record.get("id") is not None:
+            if "customer" in record:
+                values.append(f"V-{record['id']:06d}")
+            elif "supplier" in record or "supplier_id" in record:
+                values.append(
+                    str(record.get("invoice_number") or f"C-{record['id']:06d}")
+                )
+        if any(needle in value.casefold() for value in values):
+            matches.append(record)
+    return matches
+
+
 def dashboard():
     page_header("Dashboard", "Resumen general del negocio")
+    search = current_search()
+    if search:
+        products = api("GET", "/products", params={"q": search, "active": True})
+        if products is not None:
+            st.subheader("Productos encontrados")
+            if products:
+                st.dataframe(
+                    [
+                        {
+                            "Código": item["code"],
+                            "Producto": item["name"],
+                            "Categoría": item.get("category") or "Sin categoría",
+                            "Existencias": item["quantity"],
+                            "Estado": item["stock_status"],
+                        }
+                        for item in products
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
+            else:
+                st.info("No se encontraron productos con esa búsqueda.")
     data = api("GET", "/dashboard")
     if not data:
         return
@@ -748,7 +858,7 @@ def dashboard():
 def products_page():
     page_header("Productos", "Administra el catálogo y las existencias")
     filters = st.columns([1, 1])
-    search = st.session_state.get("global_search", "").strip()
+    search = current_search()
     status_filter = st.selectbox(
         "Estado del producto", ["Activos", "Archivados", "Todos"], key="product-status-filter"
     )
@@ -770,7 +880,65 @@ def products_page():
         products = [product for product in products if product["stock_status"] == stock_filter]
     if products is not None:
         if products:
-            st.dataframe(products, hide_index=True)
+            is_admin = st.session_state.get("user", {}).get("role") == "ADMIN_TOTAL"
+            for product in products:
+                with st.container(border=True):
+                    columns = st.columns([3, 1.5, 0.45, 0.45] if is_admin else [3, 1])
+                    columns[0].markdown(f"**{product['name']}**")
+                    columns[0].caption(
+                        f"{product['code']} · {product['quantity']} unidades · "
+                        f"{money(product['sale_price'])}"
+                    )
+                    columns[0].caption(
+                        f"Categoría: {product.get('category') or 'Sin categoría'}"
+                    )
+                    description = (product.get("description") or "").strip()
+                    if description:
+                        columns[0].write(description)
+                    else:
+                        columns[0].caption("Sin descripción")
+                    columns[1].markdown(f"**{product['stock_status']}**")
+                    if is_admin:
+                        if columns[2].button(
+                            ":material/edit:",
+                            key=f"edit-product-action-{product['id']}",
+                            help=f"Editar {product['name']}",
+                        ):
+                            st.session_state.product_edit_id = product["id"]
+                            st.rerun()
+                        if product["active"] and columns[3].button(
+                            ":material/delete:",
+                            key=f"delete-product-action-{product['id']}",
+                            help=f"Retirar {product['name']} del inventario",
+                        ):
+                            request_confirmation(
+                                "Retirar producto",
+                                "El producto dejará de estar disponible y se conservará "
+                                "su historial.",
+                                "archive_product",
+                                {"product_id": product["id"]},
+                                confirm_label="Retirar producto",
+                                details=[{"Producto": product["name"]}],
+                                danger=True,
+                            )
+            selected_product_id = st.session_state.get("product_edit_id")
+            edit_product = next(
+                (product for product in products if product["id"] == selected_product_id),
+                None,
+            )
+            if edit_product and is_admin:
+                available_suppliers = api("GET", "/suppliers") or []
+                available_suppliers = [
+                    supplier
+                    for supplier in available_suppliers
+                    if supplier.get("active", True)
+                    or supplier["id"] == edit_product.get("supplier_id")
+                ]
+                render_product_editor(
+                    edit_product,
+                    categories,
+                    available_suppliers,
+                )
             with st.expander("Ver o reemplazar imagen de producto"):
                 product_options = {
                     f"{product['code']} · {product['name']}": product for product in products
@@ -813,13 +981,12 @@ def products_page():
                             },
                         )
                         if response:
-                            st.success("Imagen del producto guardada.")
-                            st.rerun()
+                            complete_action("Imagen del producto actualizada con éxito.")
         else:
             st.info("No hay productos que coincidan con estos filtros.")
     if st.session_state.get("user", {}).get("role") == "ADMIN_TOTAL":
         st.subheader("Registrar producto")
-        suppliers = api("GET", "/suppliers") or []
+        suppliers = api("GET", "/suppliers", params={"active": True}) or []
         with st.expander("Añadir un producto", expanded=False):
             with st.form("new_product"):
                 required_fields_note()
@@ -828,9 +995,14 @@ def products_page():
                     st.markdown("**Información básica**")
                     code = st.text_input(required_label("Código"))
                     name = st.text_input(required_label("Nombre"))
-                    description = st.text_input("Descripción")
+                    description = st.text_area(required_label("Descripción"))
                     category_map = {c["name"]: c["id"] for c in categories}
-                    category = st.selectbox("Categoría", ["—"] + list(category_map))
+                    category_options = list(category_map) or ["Sin categorías disponibles"]
+                    category = st.selectbox(
+                        required_label("Categoría"),
+                        category_options,
+                        disabled=not category_map,
+                    )
                     supplier_map = {s["name"]: s["id"] for s in suppliers}
                     supplier = st.selectbox("Proveedor", ["—"] + list(supplier_map))
                 with prices:
@@ -847,160 +1019,245 @@ def products_page():
                 )
                 submitted = st.form_submit_button("Guardar producto", type="primary")
         if submitted:
-            result = api(
-                "POST",
-                "/products",
-                json={
-                    "code": code,
-                    "name": name,
-                    "description": description or None,
-                    "category_id": category_map.get(category),
-                    "supplier_id": supplier_map.get(supplier),
-                    "unit_cost": cost,
-                    "sale_price": price,
-                    "quantity": quantity,
-                    "minimum_stock": minimum,
-                },
-            )
-            if result:
-                if uploaded_image:
-                    image_result = api(
-                        "POST",
-                        f"/products/{result['id']}/image",
-                        content=uploaded_image.getvalue(),
-                        headers={
-                            "Content-Type": uploaded_image.type or "application/octet-stream"
-                        },
-                    )
-                    if image_result:
-                        st.success("Producto e imagen guardados.")
-                        st.rerun()
-                    else:
-                        st.warning(
-                            "El producto se guardó, pero no se pudo guardar la imagen. "
-                            "Puedes intentarlo de nuevo desde el catálogo."
-                        )
-                else:
-                    st.success("Producto guardado.")
-                    st.rerun()
-
-        if products:
-            st.subheader("Editar o retirar producto")
-            edit_options = {
-                f"{product['code']} · {product['name']}": product for product in products
-            }
-            edit_label = st.selectbox(
-                "Producto por editar",
-                list(edit_options),
-                key="edit-product-selection",
-            )
-            edit_product = edit_options[edit_label]
-            with st.form(f"edit-product-{edit_product['id']}"):
-                required_fields_note()
-                basic, prices = st.columns(2)
-                with basic:
-                    code = st.text_input(
-                        required_label("Código"),
-                        value=edit_product["code"],
-                        key=f"edit-product-code-{edit_product['id']}",
-                    )
-                    name = st.text_input(
-                        required_label("Nombre"),
-                        value=edit_product["name"],
-                        key=f"edit-product-name-{edit_product['id']}",
-                    )
-                    description = st.text_area(
-                        "Descripción",
-                        value=edit_product.get("description") or "",
-                        key=f"edit-product-description-{edit_product['id']}",
-                    )
-                    category_names = ["—"] + list(category_map)
-                    category_value = edit_product.get("category") or "—"
-                    category = st.selectbox(
-                        "Categoría",
-                        category_names,
-                        index=category_names.index(category_value)
-                        if category_value in category_names
-                        else 0,
-                        key=f"edit-product-category-{edit_product['id']}",
-                    )
-                    supplier_map = {item["name"]: item["id"] for item in suppliers}
-                    supplier_names = ["—"] + list(supplier_map)
-                    supplier_value = edit_product.get("supplier") or "—"
-                    supplier = st.selectbox(
-                        "Proveedor",
-                        supplier_names,
-                        index=supplier_names.index(supplier_value)
-                        if supplier_value in supplier_names
-                        else 0,
-                        key=f"edit-product-supplier-{edit_product['id']}",
-                    )
-                with prices:
-                    cost = st.number_input(
-                        "Precio de costo",
-                        min_value=0.0,
-                        value=float(edit_product["unit_cost"]),
-                        step=1000.0,
-                        key=f"edit-product-cost-{edit_product['id']}",
-                    )
-                    price = st.number_input(
-                        "Precio de venta",
-                        min_value=0.0,
-                        value=float(edit_product["sale_price"]),
-                        step=1000.0,
-                        key=f"edit-product-price-{edit_product['id']}",
-                    )
-                    minimum = st.number_input(
-                        "Stock mínimo",
-                        min_value=0,
-                        value=edit_product["minimum_stock"],
-                        step=1,
-                        key=f"edit-product-minimum-{edit_product['id']}",
-                    )
-                    active = st.checkbox(
-                        "Producto activo",
-                        value=edit_product["active"],
-                        key=f"edit-product-active-{edit_product['id']}",
-                    )
-                    st.caption(
-                        f"Existencias actuales: {edit_product['quantity']}. "
-                        "Para cambiarlas, registra un movimiento de inventario."
-                    )
-                save_edit = st.form_submit_button("Guardar cambios", type="primary")
-            if save_edit:
-                updated = api(
-                    "PUT",
-                    f"/products/{edit_product['id']}",
+            if not description.strip():
+                st.error("Escribe una descripción para el producto.")
+            elif category not in category_map:
+                st.error("Selecciona una categoría válida para el producto.")
+            else:
+                result = api(
+                    "POST",
+                    "/products",
                     json={
                         "code": code,
                         "name": name,
-                        "description": description or None,
-                        "category_id": category_map.get(category),
+                        "description": description.strip(),
+                        "category_id": category_map[category],
                         "supplier_id": supplier_map.get(supplier),
-                        "quantity": edit_product["quantity"],
-                        "minimum_stock": minimum,
                         "unit_cost": cost,
                         "sale_price": price,
-                        "active": active,
+                        "quantity": quantity,
+                        "minimum_stock": minimum,
                     },
                 )
-                if updated:
-                    st.success("Producto actualizado.")
-                    st.rerun()
+                if result:
+                    if uploaded_image:
+                        image_result = api(
+                            "POST",
+                            f"/products/{result['id']}/image",
+                            content=uploaded_image.getvalue(),
+                            headers={
+                                "Content-Type": uploaded_image.type or "application/octet-stream"
+                            },
+                        )
+                        if image_result:
+                            complete_action("Producto agregado al inventario con éxito.")
+                        else:
+                            st.success("Producto agregado al inventario con éxito.")
+                            st.error(
+                                "El producto se guardó, pero no se pudo guardar la imagen. "
+                                "Puedes intentarlo de nuevo desde el catálogo."
+                            )
+                    else:
+                        complete_action("Producto agregado al inventario con éxito.")
 
-            if edit_product["active"]:
-                confirm_archive = st.checkbox(
-                    f"Confirmo retirar {edit_product['name']} del inventario",
-                    key=f"confirm-archive-product-{edit_product['id']}",
+@st.dialog("Editar producto", width="large", dismissible=False, icon=":material/edit:")
+def render_product_editor(
+    edit_product: dict, categories: list[dict], suppliers: list[dict]
+) -> None:
+    st.subheader(f"Editar producto · {edit_product['name']}")
+    category_map = {item["name"]: item["id"] for item in categories}
+    supplier_map = {item["name"]: item["id"] for item in suppliers}
+    with st.form(f"edit-product-{edit_product['id']}"):
+        required_fields_note()
+        basic, prices = st.columns(2)
+        with basic:
+            code = st.text_input(
+                required_label("Código"),
+                value=edit_product["code"],
+                key=f"edit-product-code-{edit_product['id']}",
+            )
+            name = st.text_input(
+                required_label("Nombre"),
+                value=edit_product["name"],
+                key=f"edit-product-name-{edit_product['id']}",
+            )
+            description = st.text_area(
+                "Descripción",
+                value=edit_product.get("description") or "",
+                key=f"edit-product-description-{edit_product['id']}",
+            )
+            category_names = ["—"] + list(category_map)
+            category_value = edit_product.get("category") or "—"
+            category = st.selectbox(
+                "Categoría",
+                category_names,
+                index=category_names.index(category_value)
+                if category_value in category_names
+                else 0,
+                key=f"edit-product-category-{edit_product['id']}",
+            )
+            supplier_names = ["—"] + list(supplier_map)
+            supplier_value = edit_product.get("supplier") or "—"
+            supplier = st.selectbox(
+                "Proveedor",
+                supplier_names,
+                index=supplier_names.index(supplier_value)
+                if supplier_value in supplier_names
+                else 0,
+                key=f"edit-product-supplier-{edit_product['id']}",
+            )
+        with prices:
+            cost = st.number_input(
+                "Precio de costo",
+                min_value=0.0,
+                value=float(edit_product["unit_cost"]),
+                step=1000.0,
+                key=f"edit-product-cost-{edit_product['id']}",
+            )
+            price = st.number_input(
+                "Precio de venta",
+                min_value=0.0,
+                value=float(edit_product["sale_price"]),
+                step=1000.0,
+                key=f"edit-product-price-{edit_product['id']}",
+            )
+            minimum = st.number_input(
+                "Stock mínimo",
+                min_value=0,
+                value=edit_product["minimum_stock"],
+                step=1,
+                key=f"edit-product-minimum-{edit_product['id']}",
+            )
+            active = st.checkbox(
+                "Producto activo",
+                value=edit_product["active"],
+                key=f"edit-product-active-{edit_product['id']}",
+            )
+            st.caption(
+                f"Existencias actuales: {edit_product['quantity']}. "
+                "Para cambiarlas, registra un movimiento de inventario."
+            )
+        save_edit = st.form_submit_button("Guardar cambios", type="primary")
+    if save_edit:
+        product_data = {
+            "code": code,
+            "name": name,
+            "description": description or None,
+            "category_id": category_map.get(category),
+            "supplier_id": supplier_map.get(supplier),
+            "quantity": edit_product["quantity"],
+            "minimum_stock": minimum,
+            "unit_cost": cost,
+            "sale_price": price,
+            "active": active,
+        }
+        if edit_product["active"] and not active:
+            request_confirmation(
+                "Desactivar producto",
+                f"También se guardarán los demás cambios del formulario. "
+                f"{edit_product['name']} dejará de estar disponible para nuevas ventas.",
+                "update_product",
+                {
+                    "product_id": edit_product["id"],
+                    "data": product_data,
+                    "notice": "Producto editado con éxito.",
+                },
+                confirm_label="Desactivar producto",
+                details=[
+                    {
+                        "Producto": edit_product["name"],
+                        "Estado actual": "Activo",
+                        "Nuevo estado": "Inactivo",
+                    }
+                ],
+            )
+        else:
+            updated = api(
+                "PUT",
+                f"/products/{edit_product['id']}",
+                json=product_data,
+            )
+            if updated:
+                st.session_state.pop("product_edit_id", None)
+                complete_action("Producto editado con éxito.")
+    if st.button("Cancelar edición", key=f"cancel-edit-product-{edit_product['id']}"):
+        st.session_state.pop("product_edit_id", None)
+        st.rerun()
+
+
+def directory_record_type(path: str) -> str:
+    return {"suppliers": "proveedor", "customers": "cliente"}.get(
+        path.strip("/"), "registro"
+    )
+
+
+@st.dialog("Editar registro", width="large", dismissible=False, icon=":material/edit:")
+def render_directory_editor(
+    record_type: str,
+    path: str,
+    fields: list[tuple[str, str, str]],
+    record: dict,
+) -> None:
+    record_type_label = record_type.capitalize()
+    st.subheader(f"Editar {record_type} · {record['name']}")
+    with st.form(f"edit-directory-form-{path}-{record['id']}"):
+        required_fields_note()
+        values = {}
+        for label, key, kind in fields:
+            field_label = required_label(label) if key == "name" else label
+            current = record.get(key) or ""
+            widget_key = f"edit-directory-{path}-{record['id']}-{key}"
+            values[key] = (
+                st.text_input(field_label, value=current, key=widget_key)
+                if kind == "text"
+                else st.text_area(field_label, value=current, key=widget_key)
+            )
+        active = st.checkbox(
+            f"{record_type_label} activo",
+            value=record.get("active", True),
+            key=f"edit-directory-{path}-{record['id']}-active",
+        )
+        submitted = st.form_submit_button("Guardar cambios", type="primary")
+    if submitted:
+        clean = {key: value or None for key, value in values.items()}
+        clean["active"] = active
+        if record.get("active", True) and not active:
+            request_confirmation(
+                f"Retirar {record_type}",
+                f"{record['name']} dejará de estar disponible para nuevas operaciones. "
+                "Su historial se conservará.",
+                "update_directory_record",
+                {
+                    "path": path,
+                    "record_id": record["id"],
+                    "data": clean,
+                    "notice": (
+                        f"{record_type_label} retirado con éxito; se conserva el historial."
+                    ),
+                },
+                confirm_label=f"Retirar {record_type}",
+                details=[
+                    {
+                        "Registro": record["name"],
+                        "Estado actual": "Activo",
+                        "Nuevo estado": "Inactivo",
+                    }
+                ],
+                danger=True,
+            )
+        else:
+            updated = api("PUT", f"{path}/{record['id']}", json=clean)
+            if updated:
+                st.session_state.pop("directory_edit", None)
+                notice = (
+                    f"{record_type_label} activado con éxito."
+                    if active and not record.get("active", True)
+                    else f"{record_type_label} editado con éxito."
                 )
-                if st.button(
-                    "Retirar producto del inventario",
-                    disabled=not confirm_archive,
-                    key=f"archive-product-{edit_product['id']}",
-                ):
-                    if api("DELETE", f"/products/{edit_product['id']}") is not None:
-                        st.success("Producto retirado; se conserva el historial.")
-                        st.rerun()
+                complete_action(notice)
+    if st.button("Cancelar edición", key=f"cancel-directory-edit-{path}-{record['id']}"):
+        st.session_state.pop("directory_edit", None)
+        st.rerun()
 
 
 def directory_page(
@@ -1012,24 +1269,84 @@ def directory_page(
     can_edit: bool = False,
 ):
     page_header(title, "Consulta y administra tus registros")
-    search = st.text_input("Buscar en la lista", placeholder=f"Buscar {title.lower()}...")
+    search = current_search()
     records = api("GET", path)
-    if records and search:
-        needle = search.casefold()
-        records = [
-            record
-            for record in records
-            if any(
-                needle in str(value).casefold() for value in record.values() if value is not None
-            )
-        ]
+    if records is not None and search:
+        records = filter_search_results(
+            records,
+            search,
+            tuple(key for _, key, _ in fields) + ("id",),
+        )
     if records is not None:
         if records:
-            st.dataframe(records, hide_index=True)
+            for record in records:
+                with st.container(border=True):
+                    columns = (
+                        st.columns([3, 1, 0.45, 0.45])
+                        if can_edit
+                        else st.columns([3, 1])
+                    )
+                    columns[0].markdown(f"**{record['name']}**")
+                    for label, key, _ in fields:
+                        if key == "name":
+                            continue
+                        value = record.get(key)
+                        if value:
+                            columns[0].caption(f"{label}: {value}")
+                    columns[1].markdown(
+                        "**ACTIVO**" if record.get("active", True) else "**INACTIVO**"
+                    )
+                    if can_edit:
+                        if columns[2].button(
+                            ":material/edit:",
+                            key=f"edit-directory-{path}-{record['id']}",
+                            help=f"Editar {record['name']}",
+                        ):
+                            st.session_state.directory_edit = {
+                                "path": path,
+                                "record_id": record["id"],
+                            }
+                            st.rerun()
+                        if record.get("active", True) and columns[3].button(
+                            ":material/delete:",
+                            key=f"delete-directory-{path}-{record['id']}",
+                            help=f"Retirar {record['name']}",
+                        ):
+                            record_type = directory_record_type(path)
+                            record_data = {
+                                key: record.get(key)
+                                for _, key, _ in fields
+                            }
+                            record_data["active"] = False
+                            request_confirmation(
+                                f"Retirar {record_type}",
+                                f"{record['name']} dejará de estar disponible para nuevas "
+                                "operaciones. Su historial se conservará.",
+                                "update_directory_record",
+                                {
+                                    "path": path,
+                                    "record_id": record["id"],
+                                    "data": record_data,
+                                    "notice": (
+                                        f"{record_type.capitalize()} retirado con éxito; "
+                                        "se conserva el historial."
+                                    ),
+                                },
+                                confirm_label=f"Retirar {record_type}",
+                                details=[
+                                    {
+                                        "Registro": record["name"],
+                                        "Estado actual": "Activo",
+                                        "Nuevo estado": "Inactivo",
+                                    }
+                                ],
+                                danger=True,
+                            )
         else:
             st.info("No hay registros que coincidan con tu búsqueda.")
     if can_create:
-        with st.expander(f"Registrar {title.rstrip('s').lower()}", expanded=False):
+        record_type = directory_record_type(path)
+        with st.expander(f"Registrar {record_type}", expanded=False):
             with st.form(f"new_{path}"):
                 required_fields_note()
                 values = {}
@@ -1047,53 +1364,28 @@ def directory_page(
                     clean["active"] = True
                 result = api("POST", path, json=clean)
                 if result:
-                    st.success("Registro guardado.")
-                    st.rerun()
-    if can_edit and records:
-        st.subheader(f"Editar {title.lower()}")
-        record_options = {
-            f"{record['name']} · #{record['id']}": record for record in records
-        }
-        selected_label = st.selectbox(
-            f"{title[:-1] if title.endswith('s') else title} por editar",
-            list(record_options),
-            key=f"edit-record-{path}",
+                    complete_action(f"{record_type.capitalize()} agregado con éxito.")
+    edit_state = st.session_state.get("directory_edit")
+    if edit_state and edit_state.get("path") != path:
+        st.session_state.pop("directory_edit", None)
+        edit_state = None
+    if can_edit and records and edit_state:
+        selected_record = next(
+            (record for record in records if record["id"] == edit_state["record_id"]),
+            None,
         )
-        selected_record = record_options[selected_label]
-        with st.form(f"edit-record-form-{path}-{selected_record['id']}"):
-            required_fields_note()
-            values = {}
-            for label, key, kind in fields:
-                field_label = required_label(label) if key == "name" else label
-                current = selected_record.get(key) or ""
-                widget_key = f"edit-{path}-{selected_record['id']}-{key}"
-                values[key] = (
-                    st.text_input(field_label, value=current, key=widget_key)
-                    if kind == "text"
-                    else st.text_area(
-                        field_label,
-                        value=current,
-                        key=widget_key,
-                    )
-                )
-            active = st.checkbox(
-                "Registro activo",
-                value=selected_record.get("active", True),
-                key=f"edit-{path}-{selected_record['id']}-active",
-            )
-            submitted = st.form_submit_button("Guardar cambios", type="primary")
-        if submitted:
-            clean = {key: value or None for key, value in values.items()}
-            clean["active"] = active
-            result = api("PUT", f"{path}/{selected_record['id']}", json=clean)
-            if result:
-                st.success("Registro actualizado.")
-                st.rerun()
+        if selected_record:
+            record_type = directory_record_type(path)
+            render_directory_editor(record_type, path, fields, selected_record)
 
 
 def inventory_page():
     page_header("Inventario", "Consulta las existencias disponibles")
-    products = api("GET", "/products", params={"active": True})
+    products = api(
+        "GET",
+        "/products",
+        params={"active": True, **({"q": current_search()} if current_search() else {})},
+    )
     if products is not None:
         low_stock = sum(product["stock_status"] == "STOCK BAJO" for product in products)
         out_of_stock = sum(product["stock_status"] == "AGOTADO" for product in products)
@@ -1171,7 +1463,7 @@ def product_image_placeholder() -> bytes:
 def movements_page(show_title: bool = True):
     if show_title:
         page_header("Movimientos de inventario", "Entradas, salidas y ajustes trazables")
-    if st.session_state.get("user", {}).get("role") == "ADMIN_TOTAL":
+    if not show_title and st.session_state.get("user", {}).get("role") == "ADMIN_TOTAL":
         products = api("GET", "/products") or []
         with st.form(f"movement-{show_title}"):
             required_fields_note()
@@ -1193,24 +1485,48 @@ def movements_page(show_title: bool = True):
             if len(reason.strip()) < 3:
                 st.error("Describe el motivo con al menos 3 caracteres.")
                 return
-            result = api(
-                "POST",
-                "/inventory/movements",
-                json={
-                    "product_id": labels[selected],
+            product = next(product for product in products if product["id"] == labels[selected])
+            current_quantity = product["quantity"]
+            new_quantity = {
+                "ENTRADA": current_quantity + quantity,
+                "SALIDA": current_quantity - quantity,
+                "AJUSTE": quantity,
+            }[movement_type]
+            if new_quantity < 0:
+                st.error(f"No hay existencias suficientes de {product['name']} para esa salida.")
+                return
+            request_confirmation(
+                "Confirmar movimiento de inventario",
+                f"Se registrará un movimiento de tipo {movement_type.lower()} para "
+                f"{product['name']}.",
+                "inventory_movement",
+                {
+                    "product_id": product["id"],
                     "movement_type": movement_type,
                     "quantity": quantity,
                     "reason": reason,
                 },
+                confirm_label="Registrar movimiento",
+                details=[
+                    {
+                        "Producto": product["name"],
+                        "Existencia actual": current_quantity,
+                        "Existencia después": new_quantity,
+                        "Motivo": reason,
+                    }
+                ],
+                danger=movement_type == "SALIDA" or new_quantity < current_quantity,
             )
-            if result:
-                st.success("Movimiento registrado.")
-                st.rerun()
     if show_title:
         movement_filter = st.selectbox("Filtrar por tipo", ["Todos", "ENTRADA", "SALIDA", "AJUSTE"])
         params = {} if movement_filter == "Todos" else {"movement_type": movement_filter}
         movements = api("GET", "/inventory/movements", params=params)
         if movements is not None:
+            movements = filter_search_results(
+                movements,
+                current_search(),
+                ("id", "product", "type", "quantity", "reason", "user", "created_at"),
+            )
             if movements:
                 st.dataframe(movements, hide_index=True)
             else:
@@ -1284,7 +1600,7 @@ def sales_page():
     if "sale_idempotency_key" not in st.session_state:
         st.session_state.sale_idempotency_key = str(uuid.uuid4())
     products = api("GET", "/products", params={"active": True}) or []
-    customers = api("GET", "/customers") or []
+    customers = api("GET", "/customers", params={"active": True}) or []
     customer_map = {customer["name"]: customer["id"] for customer in customers}
     product_line_controls("sale")
     with st.form("sale"):
@@ -1301,42 +1617,119 @@ def sales_page():
         )
     if submitted and lines:
         if len({line["product_id"] for line in lines}) != len(lines):
-            st.warning("Selecciona cada producto una sola vez en la venta.")
+            st.error("Selecciona cada producto una sola vez en la venta.")
             return
-        result = api(
-            "POST",
-            "/sales",
-            headers={"Idempotency-Key": st.session_state.sale_idempotency_key},
-            json={
-                "customer_id": customer_map.get(customer),
-                "payment_method": payment,
-                "discount": discount,
-                "notes": notes or None,
-                "items": lines,
-            },
+        product_by_id = {product["id"]: product for product in products}
+        insufficient = [
+            product_by_id[line["product_id"]]["name"]
+            for line in lines
+            if line["quantity"] > product_by_id[line["product_id"]]["quantity"]
+        ]
+        if insufficient:
+            st.error(f"Existencias insuficientes para: {', '.join(insufficient)}.")
+            return
+        line_details = [
+            {
+                "Código": product_by_id[line["product_id"]]["code"],
+                "Producto": product_by_id[line["product_id"]]["name"],
+                "Cantidad": line["quantity"],
+                "Precio unitario": money(product_by_id[line["product_id"]]["sale_price"]),
+                "Existencia actual": product_by_id[line["product_id"]]["quantity"],
+                "Existencia después": (
+                    product_by_id[line["product_id"]]["quantity"] - line["quantity"]
+                ),
+                "Subtotal": money(
+                    Decimal(str(product_by_id[line["product_id"]]["sale_price"]))
+                    * line["quantity"]
+                ),
+            }
+            for line in lines
+        ]
+        subtotal = sum(
+            (
+                Decimal(str(product_by_id[line["product_id"]]["sale_price"]))
+                * line["quantity"]
+                for line in lines
+            ),
+            Decimal("0"),
         )
-        if result:
-            st.success(f"Venta #{result['id']} confirmada por {money(result['total'])}.")
-            st.session_state.sale_idempotency_key = str(uuid.uuid4())
-            reset_product_lines("sale")
-            st.rerun()
+        if Decimal(str(discount)) > subtotal:
+            st.error("El descuento supera el subtotal de la venta.")
+            return
+        sale_payload = {
+            "customer_id": customer_map.get(customer),
+            "payment_method": payment,
+            "discount": discount,
+            "notes": notes or None,
+            "items": lines,
+        }
+        request_confirmation(
+            "Revisar venta",
+            f"Confirma la venta para {customer}: {len(lines)} producto(s), "
+            f"subtotal {money(subtotal)}, descuento {money(discount)} y total "
+            f"{money(subtotal - Decimal(str(discount)))}. Al confirmar se descontarán "
+            "las existencias.",
+            "create_sale",
+            {
+                "data": sale_payload,
+                "idempotency_key": st.session_state.sale_idempotency_key,
+            },
+            confirm_label="Confirmar venta",
+            details=line_details,
+        )
+    last_sale_invoice_id = st.session_state.get("last_sale_invoice_id")
+    if last_sale_invoice_id:
+        last_sale_invoice = api("GET", f"/sales/{last_sale_invoice_id}")
+        if last_sale_invoice:
+            st.subheader("Factura de la última venta")
+            render_sale_invoice(last_sale_invoice, "last-sale")
     st.subheader("Historial de ventas")
     sales = api("GET", "/sales")
     if sales is not None:
-        st.dataframe(sales, hide_index=True)
-        cancelable = [sale["id"] for sale in sales if sale["status"] == "CONFIRMADA"]
+        visible_sales = filter_search_results(
+            sales,
+            current_search(),
+            (
+                "id",
+                "invoice_number",
+                "customer",
+                "status",
+                "payment_method",
+                "created_at",
+                "total",
+            ),
+        )
+        if visible_sales:
+            st.dataframe(visible_sales, hide_index=True)
+        else:
+            st.info("No se encontraron ventas con esa búsqueda.")
+        cancelable = [
+            sale["id"] for sale in visible_sales if sale["status"] == "CONFIRMADA"
+        ]
         if cancelable and st.session_state.get("user", {}).get("role") == "ADMIN_TOTAL":
             sale_id = st.selectbox("Cancelar venta confirmada", cancelable)
             if st.button("Cancelar y devolver unidades al inventario"):
-                result = api("POST", f"/sales/{sale_id}/cancel")
-                if result:
-                    st.success("Venta cancelada y movimiento compensatorio registrado.")
-                    st.rerun()
+                selected_sale = next(sale for sale in visible_sales if sale["id"] == sale_id)
+                request_confirmation(
+                    "Cancelar venta",
+                    "La venta se anulará y las unidades vendidas se devolverán al inventario.",
+                    "cancel_sale",
+                    {"sale_id": sale_id},
+                    confirm_label="Cancelar venta y devolver existencias",
+                    details=[
+                        {
+                            "Factura": f"V-{sale_id:06d}",
+                            "Cliente": selected_sale["customer"],
+                            "Total": money(selected_sale["total"]),
+                        }
+                    ],
+                    danger=True,
+                )
     st.subheader("Pedidos")
     with st.form("order"):
         required_fields_note()
         order_products = api("GET", "/products") or []
-        order_customers = api("GET", "/customers") or []
+        order_customers = api("GET", "/customers", params={"active": True}) or []
         options = {p["name"]: p for p in order_products}
         customer_options = {c["name"]: c["id"] for c in order_customers}
         product = st.selectbox(
@@ -1367,21 +1760,33 @@ def sales_page():
         )
         if result:
             availability = result["availability"][0]
-            st.success(f"Pedido #{result['id']} creado sin descontar inventario.")
+            st.session_state["last_order_notice"] = result["id"]
             if not availability["sufficient"]:
-                st.warning(
-                    f"Disponibles: {availability['available']} · "
-                    f"solicitados: {availability['requested']}"
+                st.session_state["last_order_shortage"] = (
+                    availability["available"],
+                    availability["requested"],
                 )
             st.rerun()
+    order_notice_id = st.session_state.pop("last_order_notice", None)
+    if order_notice_id is not None:
+        st.success(f"Pedido #{order_notice_id} creado con éxito. No descontó inventario.")
+        shortage = st.session_state.pop("last_order_shortage", None)
+        if shortage:
+            st.warning(
+                    f"Disponibles: {shortage[0]} · solicitados: {shortage[1]}"
+                )
     orders = api("GET", "/orders")
     if orders is not None:
-        st.dataframe(orders, hide_index=True)
+        visible_orders = filter_search_results(
+            orders, current_search(), ("id", "customer_id", "status", "created_at")
+        )
+        if visible_orders:
+            st.dataframe(visible_orders, hide_index=True)
 
 
 def purchases_page():
     page_header("Compras", "Registra pedidos a proveedores y confirma su recepción")
-    suppliers = api("GET", "/suppliers") or []
+    suppliers = api("GET", "/suppliers", params={"active": True}) or []
     products = api("GET", "/products", params={"active": True}) or []
     product_line_controls("purchase")
     with st.form("purchase"):
@@ -1399,7 +1804,7 @@ def purchases_page():
         )
     if submitted and supplier in supplier_map and lines:
         if len({line["product_id"] for line in lines}) != len(lines):
-            st.warning("Selecciona cada producto una sola vez en la compra.")
+            st.error("Selecciona cada producto una sola vez en la compra.")
             return
         result = api(
             "POST",
@@ -1411,17 +1816,29 @@ def purchases_page():
             },
         )
         if result:
-            st.success(
-                f"Compra #{result['id']} guardada. El inventario no cambia hasta confirmar "
-                "la recepción."
-            )
+            st.session_state["last_purchase_notice"] = result["id"]
             reset_product_lines("purchase")
             st.rerun()
+    purchase_notice_id = st.session_state.pop("last_purchase_notice", None)
+    if purchase_notice_id is not None:
+        st.success(
+            f"Compra exitosa. Compra #{purchase_notice_id} registrada; pendiente de recepción."
+        )
     st.subheader("Historial de compras")
     purchases = api("GET", "/purchases")
     if purchases is not None:
-        st.dataframe(purchases, hide_index=True)
-        pending = [purchase for purchase in purchases if purchase["status"] != "RECIBIDA"]
+        visible_purchases = filter_search_results(
+            purchases,
+            current_search(),
+            ("id", "invoice_number", "supplier", "supplier_id", "status", "total", "created_at"),
+        )
+        if visible_purchases:
+            st.dataframe(visible_purchases, hide_index=True)
+        else:
+            st.info("No se encontraron compras con esa búsqueda.")
+        pending = [
+            purchase for purchase in visible_purchases if purchase["status"] != "RECIBIDA"
+        ]
         if pending and st.session_state.get("user", {}).get("role") == "ADMIN_TOTAL":
             selected_id = st.selectbox(
                 "Compra para recibir", [purchase["id"] for purchase in pending]
@@ -1439,16 +1856,26 @@ def purchases_page():
                     key_name = f"receipt-key-{selected_id}"
                     if key_name not in st.session_state:
                         st.session_state[key_name] = str(uuid.uuid4())
-                    result = api(
-                        "POST",
-                        f"/purchases/{selected_id}/receive",
-                        headers={"Idempotency-Key": st.session_state[key_name]},
-                        json={"items": receipt_items},
+                    request_confirmation(
+                        "Confirmar recepción de compra",
+                        "Al confirmar, estas unidades se sumarán al inventario.",
+                        "receive_purchase",
+                        {
+                            "purchase_id": selected_id,
+                            "idempotency_key": st.session_state[key_name],
+                            "items": receipt_items,
+                        },
+                        confirm_label="Confirmar recepción",
+                        details=[
+                            {
+                                "Producto": item["product"],
+                                "Cantidad por recibir": item["pending_quantity"],
+                                "Costo unitario": money(item["unit_cost"]),
+                            }
+                            for item in detail["items"]
+                            if item["pending_quantity"] > 0
+                        ],
                     )
-                    if result:
-                        st.session_state[key_name] = str(uuid.uuid4())
-                        st.success("Recepción confirmada; el inventario fue actualizado.")
-                        st.rerun()
 
 
 def invoice_document(kind: str, data: dict) -> str:
@@ -1559,6 +1986,30 @@ def invoice_document(kind: str, data: dict) -> str:
 </html>"""
 
 
+def render_sale_invoice(sale: dict, key_prefix: str) -> None:
+    st.dataframe(
+        [
+            {
+                "Código": item["code"],
+                "Producto": item["product"],
+                "Cantidad": item["quantity"],
+                "Precio unitario": money(item["unit_price"]),
+                "Subtotal": money(item["subtotal"]),
+            }
+            for item in sale["items"]
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+    st.download_button(
+        "Descargar factura de venta imprimible",
+        invoice_document("venta", sale),
+        file_name=f"factura-venta-{sale['id']}.html",
+        mime="text/html",
+        key=f"{key_prefix}-invoice-{sale['id']}",
+    )
+
+
 def invoices_page():
     page_header("Facturas", "Consulta y descarga facturas de ventas y compras")
     sales_tab, purchases_tab = st.tabs(["Facturas de venta", "Facturas de compra"])
@@ -1566,8 +2017,21 @@ def invoices_page():
         sales = api("GET", "/sales")
         if sales is None:
             return
+        sales = filter_search_results(
+            sales,
+            current_search(),
+            (
+                "id",
+                "invoice_number",
+                "customer",
+                "created_at",
+                "status",
+                "payment_method",
+                "total",
+            ),
+        )
         if not sales:
-            st.info("Aún no hay ventas para mostrar como factura.")
+            st.info("No se encontraron facturas de venta con esa búsqueda.")
         else:
             st.dataframe(
                 [
@@ -1595,34 +2059,18 @@ def invoices_page():
                     "Reinicia el servidor de FastAPI y vuelve a cargar esta página."
                 )
             else:
-                st.dataframe(
-                    [
-                        {
-                            "Código": item["code"],
-                            "Producto": item["product"],
-                            "Cantidad": item["quantity"],
-                            "Precio unitario": money(item["unit_price"]),
-                            "Subtotal": money(item["subtotal"]),
-                        }
-                        for item in items
-                    ],
-                    hide_index=True,
-                    width="stretch",
-                )
-                document = invoice_document("venta", selected_sale)
-                selected_id = selected_sale["id"]
-                st.download_button(
-                    "Descargar factura de venta imprimible",
-                    document,
-                    file_name=f"factura-venta-{selected_id}.html",
-                    mime="text/html",
-                )
+                render_sale_invoice(selected_sale, "selected-sale")
     with purchases_tab:
         purchases = api("GET", "/purchases")
         if purchases is None:
             return
+        purchases = filter_search_results(
+            purchases,
+            current_search(),
+            ("id", "invoice_number", "supplier", "supplier_id", "created_at", "status", "total"),
+        )
         if not purchases:
-            st.info("Aún no hay compras para mostrar como factura.")
+            st.info("No se encontraron facturas de compra con esa búsqueda.")
         else:
             st.dataframe(
                 [
@@ -1698,7 +2146,11 @@ def reports_page():
         "Utilidad estimada = ventas confirmadas − costo registrado de productos − "
         "gastos registrados."
     )
-    rows = report["sales"]
+    rows = filter_search_results(
+        report["sales"],
+        current_search(),
+        ("id", "created_at", "total", "status", "payment_method"),
+    )
     st.dataframe(rows, hide_index=True)
     if rows:
         buffer = io.StringIO()
@@ -1713,11 +2165,17 @@ def reports_page():
 
 def users_page():
     page_header("Usuarios y permisos", "Aprueba solicitudes y administra accesos")
+    search = current_search()
     pending = api("GET", "/auth/requests")
     if pending is None:
         return
+    pending = filter_search_results(pending, search, ("id", "full_name", "email", "role"))
     if not pending:
-        st.info("No hay solicitudes pendientes.")
+        st.info(
+            "No se encontraron solicitudes con esa búsqueda."
+            if search
+            else "No hay solicitudes pendientes."
+        )
     else:
         required_fields_note()
     for person in pending:
@@ -1730,16 +2188,37 @@ def users_page():
             key=f"role-{person['id']}",
         )
         if approve_col.button("Aprobar", key=f"approve-{person['id']}"):
-            result = api("POST", f"/auth/requests/{person['id']}/approve", json={"role": role})
-            if result:
-                st.success("Cuenta aprobada.")
-                st.rerun()
+            request_confirmation(
+                "Aprobar solicitud",
+                f"{person['full_name']} obtendrá acceso como {role_label(role).lower()}.",
+                "approve_user",
+                {"user_id": person["id"], "role": role},
+                confirm_label="Aprobar cuenta",
+                details=[
+                    {
+                        "Nombre": person["full_name"],
+                        "Correo": person["email"],
+                        "Rol asignado": role_label(role),
+                    }
+                ],
+                danger=role == "ADMIN_TOTAL",
+            )
         if reject_col.button("Rechazar", key=f"reject-{person['id']}"):
-            if api("POST", f"/auth/requests/{person['id']}/reject"):
-                st.rerun()
+            request_confirmation(
+                "Rechazar solicitud",
+                f"La solicitud de {person['full_name']} será rechazada.",
+                "reject_user",
+                {"user_id": person["id"]},
+                confirm_label="Rechazar solicitud",
+                details=[{"Nombre": person["full_name"], "Correo": person["email"]}],
+                danger=True,
+            )
     st.subheader("Cuentas activas y suspendidas")
     users = api("GET", "/users")
     if users is not None:
+        users = filter_search_results(
+            users, search, ("id", "full_name", "email", "role", "status")
+        )
         st.dataframe(
             [
                 {
@@ -1768,36 +2247,60 @@ def users_page():
                 key=f"toggle-employee-{person['id']}",
                 type="primary" if activate else "secondary",
             ):
-                result = api(
-                    "PATCH",
-                    f"/users/{person['id']}/status",
-                    params={"active": activate},
-                )
-                if result:
-                    st.success(
-                        "Cuenta de empleado activada."
+                request_confirmation(
+                    "Activar cuenta" if activate else "Desactivar cuenta",
+                    (
+                        f"{person['full_name']} podrá volver a iniciar sesión."
                         if activate
-                        else "Cuenta de empleado desactivada."
-                    )
-                    st.rerun()
+                        else f"{person['full_name']} perderá el acceso a la aplicación."
+                    ),
+                    "toggle_user",
+                    {"user_id": person["id"], "active": activate},
+                    confirm_label="Activar cuenta" if activate else "Desactivar cuenta",
+                    details=[
+                        {
+                            "Usuario": person["full_name"],
+                            "Estado actual": "Desactivado" if activate else "Activo",
+                            "Nuevo estado": "Activo" if activate else "Desactivado",
+                        }
+                    ],
+                    danger=not activate,
+                )
 
 
 def settings_page(user: dict):
     page_header("Configuración", "Administra el perfil y las preferencias de StockFlow")
     if user.get("role") != "ADMIN_TOTAL":
-        st.warning("Solo un administrador total puede acceder a la configuración.")
+        st.error("Solo un administrador total puede acceder a la configuración.")
         return
 
     section = st.session_state.get("config_section")
+    sections = [
+        ("company", "Empresa", "Perfil e información del negocio", "▤"),
+        ("inventory", "Inventario", "Umbrales y alertas de existencias", "▣"),
+        ("users", "Usuarios", "Solicitudes, roles y accesos", "♙"),
+        ("notifications", "Notificaciones", "Avisos por correo electrónico", "✉"),
+        ("security", "Seguridad", "Políticas de acceso y contraseñas", "◇"),
+        ("backups", "Respaldos", "Descargar una copia de los datos", "▤"),
+    ]
+    search = current_search().casefold()
+    matching_sections = [
+        item for item in sections if search in f"{item[1]} {item[2]}".casefold()
+    ] if search else sections
+    if section and search:
+        st.caption("Coincidencias en las opciones de configuración")
+        if matching_sections:
+            for key, title, _, _ in matching_sections:
+                if st.button(f"Abrir {title.lower()}", key=f"settings-search-{key}"):
+                    st.session_state.config_section = key
+                    st.rerun()
+        else:
+            st.info("No se encontraron opciones de configuración con esa búsqueda.")
     if not section:
-        sections = [
-            ("company", "Empresa", "Perfil e información del negocio", "▤"),
-            ("inventory", "Inventario", "Umbrales y alertas de existencias", "▣"),
-            ("users", "Usuarios", "Solicitudes, roles y accesos", "♙"),
-            ("notifications", "Notificaciones", "Avisos por correo electrónico", "✉"),
-            ("security", "Seguridad", "Políticas de acceso y contraseñas", "◇"),
-            ("backups", "Respaldos", "Descargar una copia de los datos", "▤"),
-        ]
+        sections = matching_sections
+        if not sections:
+            st.info("No se encontraron opciones de configuración con esa búsqueda.")
+            return
         for start in range(0, len(sections), 2):
             columns = st.columns(2)
             for column, (key, title, description, icon) in zip(
@@ -1845,21 +2348,35 @@ def settings_page(user: dict):
             address = st.text_area("Dirección", value=config.get("address") or "")
             submitted = st.form_submit_button("Guardar perfil", type="primary")
         if submitted:
-            result = api(
-                "PUT",
-                "/settings",
-                json={
-                    **config,
-                    "company_name": company_name,
-                    "tax_id": tax_id or None,
-                    "phone": phone or None,
-                    "email": email or None,
-                    "address": address or None,
+            new_settings = {
+                **config,
+                "company_name": company_name,
+                "tax_id": tax_id or None,
+                "phone": phone or None,
+                "email": email or None,
+                "address": address or None,
+            }
+            request_confirmation(
+                "Guardar perfil de empresa",
+                "Se actualizará la información del negocio utilizada en la aplicación.",
+                "save_settings",
+                {
+                    "data": new_settings,
+                    "notice": "Perfil de empresa guardado.",
                 },
+                confirm_label="Guardar perfil",
+                details=setting_changes(
+                    config,
+                    new_settings,
+                    {
+                        "company_name": "Nombre del negocio",
+                        "tax_id": "Identificación fiscal",
+                        "phone": "Teléfono",
+                        "email": "Correo del negocio",
+                        "address": "Dirección",
+                    },
+                ),
             )
-            if result:
-                st.success("Perfil de empresa guardado.")
-                st.rerun()
     elif section == "inventory":
         page_header("Inventario", "Define el umbral general para los avisos de existencias")
         st.caption(
@@ -1877,14 +2394,22 @@ def settings_page(user: dict):
             )
             submitted = st.form_submit_button("Guardar inventario", type="primary")
         if submitted:
-            result = api(
-                "PUT",
-                "/settings",
-                json={**config, "low_stock_threshold": threshold},
+            new_settings = {**config, "low_stock_threshold": threshold}
+            request_confirmation(
+                "Guardar umbral de inventario",
+                "Este cambio ajustará cuándo se generan avisos de existencias bajas.",
+                "save_settings",
+                {
+                    "data": new_settings,
+                    "notice": "Umbral de inventario guardado.",
+                },
+                confirm_label="Guardar umbral",
+                details=setting_changes(
+                    config,
+                    new_settings,
+                    {"low_stock_threshold": "Umbral de existencias bajas"},
+                ),
             )
-            if result:
-                st.success("Umbral de inventario guardado.")
-                st.rerun()
     elif section == "notifications":
         page_header("Notificaciones", "Configura avisos administrativos por correo")
         if config["smtp_configured"]:
@@ -1917,19 +2442,31 @@ def settings_page(user: dict):
             )
             submitted = st.form_submit_button("Guardar notificaciones", type="primary")
         if submitted:
-            result = api(
-                "PUT",
-                "/settings",
-                json={
-                    **config,
-                    "notification_email": recipient or None,
-                    "notify_low_stock": notify_low_stock,
-                    "notify_pending_users": notify_pending_users,
+            new_settings = {
+                **config,
+                "notification_email": recipient or None,
+                "notify_low_stock": notify_low_stock,
+                "notify_pending_users": notify_pending_users,
+            }
+            request_confirmation(
+                "Guardar notificaciones",
+                "Se actualizarán las preferencias de avisos por correo electrónico.",
+                "save_settings",
+                {
+                    "data": new_settings,
+                    "notice": "Preferencias de notificación guardadas.",
                 },
+                confirm_label="Guardar notificaciones",
+                details=setting_changes(
+                    config,
+                    new_settings,
+                    {
+                        "notification_email": "Correo destinatario",
+                        "notify_low_stock": "Avisos de existencias bajas",
+                        "notify_pending_users": "Avisos de solicitudes de acceso",
+                    },
+                ),
             )
-            if result:
-                st.success("Preferencias de notificación guardadas.")
-                st.rerun()
     elif section == "security":
         page_header("Seguridad", "Políticas activas para acceso y recuperación")
         cols = st.columns(3)
@@ -2008,6 +2545,239 @@ def notification_bell():
             st.info("Abre **Usuarios y permisos** para aprobar o rechazar las solicitudes.")
 
 
+def setting_changes(
+    current: dict, updated: dict, labels: dict[str, str]
+) -> list[dict[str, str]]:
+    changes = []
+    for key, label in labels.items():
+        old_value = current.get(key)
+        new_value = updated.get(key)
+        if old_value != new_value:
+            changes.append(
+                {
+                    "Configuración": label,
+                    "Valor actual": str(old_value if old_value is not None else "—"),
+                    "Nuevo valor": str(new_value if new_value is not None else "—"),
+                }
+            )
+    return changes
+
+
+def complete_action(message: str) -> None:
+    st.session_state.action_notice = message
+    st.rerun()
+
+
+def request_confirmation(
+    title: str,
+    message: str,
+    action: str,
+    payload: dict,
+    *,
+    confirm_label: str,
+    details: list[dict] | None = None,
+    danger: bool = False,
+) -> None:
+    st.session_state.pending_confirmation = {
+        "title": title,
+        "message": message,
+        "action": action,
+        "payload": payload,
+        "confirm_label": confirm_label,
+        "details": details or [],
+        "danger": danger,
+    }
+    st.rerun()
+
+
+def execute_confirmation(action: str, payload: dict) -> tuple[bool, str]:
+    if action == "create_sale":
+        result = api(
+            "POST",
+            "/sales",
+            headers={"Idempotency-Key": payload["idempotency_key"]},
+            json=payload["data"],
+        )
+        if result is None:
+            return False, ""
+        st.session_state.last_sale_invoice_id = result["id"]
+        st.session_state.sale_idempotency_key = str(uuid.uuid4())
+        reset_product_lines("sale")
+        return True, "Venta exitosa. La factura incluye todos los productos vendidos."
+    if action == "cancel_sale":
+        result = api("POST", f"/sales/{payload['sale_id']}/cancel")
+        if result is None:
+            return False, ""
+        return True, "Venta cancelada con éxito y existencias devueltas al inventario."
+    if action == "inventory_movement":
+        result = api("POST", "/inventory/movements", json=payload)
+        if result is None:
+            return False, ""
+        if payload["movement_type"] == "ENTRADA":
+            return True, "Producto agregado al inventario con éxito."
+        return True, "Existencias del inventario actualizadas con éxito."
+    if action == "receive_purchase":
+        purchase_id = payload["purchase_id"]
+        result = api(
+            "POST",
+            f"/purchases/{purchase_id}/receive",
+            headers={"Idempotency-Key": payload["idempotency_key"]},
+            json={"items": payload["items"]},
+        )
+        if result is None:
+            return False, ""
+        st.session_state[f"receipt-key-{purchase_id}"] = str(uuid.uuid4())
+        return True, "Compra recibida con éxito; el inventario fue actualizado."
+    if action == "update_directory_record":
+        result = api(
+            "PUT",
+            f"{payload['path']}/{payload['record_id']}",
+            json=payload["data"],
+        )
+        if result is None:
+            return False, ""
+        st.session_state.pop("directory_edit", None)
+        return True, payload["notice"]
+    if action == "archive_product":
+        result = api("DELETE", f"/products/{payload['product_id']}")
+        if result is None:
+            return False, ""
+        return True, "Producto retirado con éxito; se conserva el historial."
+    if action == "update_product":
+        result = api(
+            "PUT",
+            f"/products/{payload['product_id']}",
+            json=payload["data"],
+        )
+        if result is None:
+            return False, ""
+        st.session_state.pop("product_edit_id", None)
+        return True, payload.get("notice", "Producto editado con éxito.")
+    if action == "approve_user":
+        result = api(
+            "POST",
+            f"/auth/requests/{payload['user_id']}/approve",
+            json={"role": payload["role"]},
+        )
+        if result is None:
+            return False, ""
+        return True, "Cuenta aprobada con éxito."
+    if action == "reject_user":
+        result = api("POST", f"/auth/requests/{payload['user_id']}/reject")
+        if result is None:
+            return False, ""
+        return True, "Solicitud de acceso rechazada con éxito."
+    if action == "toggle_user":
+        result = api(
+            "PATCH",
+            f"/users/{payload['user_id']}/status",
+            params={"active": payload["active"]},
+        )
+        if result is None:
+            return False, ""
+        return (
+            True,
+            "Cuenta activada con éxito."
+            if payload["active"]
+            else "Cuenta desactivada con éxito.",
+        )
+    if action == "save_settings":
+        result = api("PUT", "/settings", json=payload["data"])
+        if result is None:
+            return False, ""
+        return True, payload["notice"]
+    raise ValueError(f"Acción de confirmación desconocida: {action}")
+
+
+@st.dialog("Confirmar acción", dismissible=False)
+def confirmation_dialog() -> None:
+    pending = st.session_state.get("pending_confirmation")
+    if not pending:
+        return
+    st.subheader(pending["title"])
+    if pending["danger"]:
+        st.warning(pending["message"])
+    else:
+        st.info(pending["message"])
+    if pending["details"]:
+        st.dataframe(pending["details"], hide_index=True, width="stretch")
+    cancel_col, confirm_col = st.columns(2)
+    if cancel_col.button("Volver", key="cancel-pending-confirmation", width="stretch"):
+        st.session_state.pop("pending_confirmation", None)
+        st.rerun()
+    if confirm_col.button(
+        pending["confirm_label"],
+        key="submit-pending-confirmation",
+        type="primary",
+        width="stretch",
+    ):
+        succeeded, notice = execute_confirmation(pending["action"], pending["payload"])
+        if succeeded:
+            st.session_state.action_notice = notice
+            st.session_state.pop("pending_confirmation", None)
+            st.rerun()
+
+
+@st.dialog("Mi perfil", width="large", icon=":material/account_circle:")
+def profile_dialog() -> None:
+    profile = api("GET", "/auth/me")
+    if not profile:
+        return
+
+    photo_column, details_column = st.columns([1, 2])
+    with photo_column:
+        if profile.get("profile_image_available"):
+            photo = api_binary("/auth/me/image")
+            if photo is not None:
+                st.image(photo, width=160, alt=f"Foto de perfil de {profile['full_name']}")
+        else:
+            st.info("Todavía no tienes una foto de perfil.")
+    with details_column:
+        st.markdown(f"**Correo:** {profile['email']}")
+        st.markdown(f"**Rol:** {role_label(profile['role'])}")
+        st.markdown(f"**Estado:** {profile['status']}")
+        with st.form("profile-details"):
+            full_name = st.text_input(
+                required_label("Nombre completo"),
+                value=profile["full_name"],
+                max_chars=160,
+            )
+            if st.form_submit_button("Guardar nombre", type="primary"):
+                updated_profile = api(
+                    "PATCH",
+                    "/auth/me",
+                    json={"full_name": full_name.strip()},
+                )
+                if updated_profile:
+                    st.session_state.user = updated_profile
+                    complete_action("Perfil actualizado con éxito.")
+
+        photo = st.file_uploader(
+            "Foto de perfil (JPG, PNG o WebP; máximo 5 MB)",
+            type=["jpg", "jpeg", "png", "webp"],
+            max_upload_size=5,
+            key="profile-image-upload",
+        )
+        if st.button(
+            "Guardar foto de perfil",
+            type="primary",
+            disabled=photo is None,
+            key="save-profile-image",
+        ):
+            result = api(
+                "POST",
+                "/auth/me/image",
+                content=photo.getvalue(),
+                headers={"Content-Type": photo.type or "application/octet-stream"},
+            )
+            if result:
+                st.session_state.user = {
+                    **st.session_state.user,
+                    "profile_image_available": True,
+                }
+                complete_action("Foto de perfil guardada con éxito.")
+
+
 def main():
     if not st.session_state.get("token"):
         login_view()
@@ -2026,48 +2796,109 @@ def main():
         ]
         selected = st.radio(
             "NAVEGACIÓN",
-            [f"{icon}  {label}" for icon, label in nav_items],
+            [label for _, label in nav_items],
+            format_func=lambda label: next(
+                f"{icon} {name}" for icon, name in nav_items if name == label
+            ),
             label_visibility="collapsed",
         )
         st.divider()
-        st.caption(
-            f"{user.get('full_name', 'Usuario')} · {role_label(user.get('role', ''))}"
-        )
+        if selected == "Dashboard":
+            st.caption(
+                f"{user.get('full_name', 'Usuario')} · {role_label(user.get('role', ''))}"
+            )
         if st.button("Cerrar sesión", width="stretch"):
             st.session_state.clear()
             st.rerun()
-    header_columns = st.columns(
-        [4, 1, 2] if is_admin else [4, 2],
-        vertical_alignment="center",
-    )
-    search_col = header_columns[0]
+    page = selected
+    placeholders = {
+        "Dashboard": "Buscar productos por nombre o código",
+        "Inventario": "Buscar productos en el inventario",
+        "Productos": "Buscar productos por nombre o código",
+        "Compras": "Buscar compras por proveedor, factura o estado",
+        "Ventas": "Buscar ventas por cliente, factura o estado",
+        "Proveedores": "Buscar proveedores por nombre o identificación",
+        "Clientes": "Buscar clientes por nombre o identificación",
+        "Facturas": "Buscar facturas por número, cliente o proveedor",
+        "Movimientos de inventario": "Buscar movimientos por producto, tipo o motivo",
+        "Reportes y estadísticas": "Buscar ventas en los reportes",
+        "Usuarios y permisos": "Buscar usuarios por nombre o correo",
+        "Configuración": "Buscar opciones de configuración",
+    }
+    search_key = f"header-search-{page}"
+    if page == "Dashboard":
+        header_columns = st.columns(
+            [4, 1.2, 2.5] if is_admin else [4, 2.5],
+            vertical_alignment="center",
+        )
+        search_col = header_columns[0]
+    else:
+        search_col = st.container()
+        header_columns = []
     with search_col:
-        st.text_input(
+        st.session_state.page_search = st.text_input(
             "Búsqueda rápida",
-            placeholder="Buscar productos por nombre o código",
-            key="global_search",
+            placeholder=placeholders.get(page, "Buscar en esta sección"),
+            key=search_key,
             label_visibility="collapsed",
+            width="stretch",
         )
-    profile_column = header_columns[-1]
-    if is_admin:
-        with header_columns[1]:
-            notification_bell()
-    with profile_column:
-        initials = "".join(part[0] for part in user.get("full_name", "U").split()[:2]).upper()
-        st.markdown(
-            f"<div class='top-profile'><span class='avatar'>{initials}</span>"
-            f"<div><div class='profile-name'>{user.get('full_name', '')}</div>"
-            f"<div class='profile-role'>{role_label(user.get('role', ''))}</div></div></div>",
-            unsafe_allow_html=True,
-        )
-    page = selected.split("  ", maxsplit=1)[-1]
+
+    profile_clicked = False
+    if page == "Dashboard":
+        if is_admin:
+            with header_columns[1]:
+                notification_bell()
+        profile_column = header_columns[-1]
+        with profile_column:
+            avatar_column, name_column = st.columns([1, 4], vertical_alignment="center")
+            initials = "".join(
+                part[0] for part in user.get("full_name", "U").split()[:2]
+            ).upper()
+            profile_image = (
+                api_binary("/auth/me/image")
+                if user.get("profile_image_available")
+                else None
+            )
+            if profile_image:
+                encoded_image = base64.b64encode(profile_image).decode("ascii")
+                st.markdown(
+                    f"""
+                    <style>
+                    .st-key-open-profile-avatar button {{
+                      color:transparent;
+                      background-color:transparent;
+                      background-image:url("data:image/webp;base64,{encoded_image}");
+                      background-size:cover;
+                      background-position:center;
+                    }}
+                    </style>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            profile_clicked = avatar_column.button(
+                "Foto de perfil" if profile_image else (initials or "U"),
+                key="open-profile-avatar",
+                help="Abrir mi perfil",
+                type="tertiary",
+            )
+            name_column.markdown(
+                f"<div class='profile-name'>{escape(user.get('full_name', 'Usuario'))}</div>",
+                unsafe_allow_html=True,
+            )
+            name_column.caption(role_label(user.get("role", "")))
+    if profile_clicked:
+        profile_dialog()
     if not is_admin and page in {
         "Usuarios y permisos",
         "Configuración",
         "Reportes y estadísticas",
     }:
-        st.warning("Solo un administrador total puede acceder a esta sección.")
+        st.error("Solo un administrador total puede acceder a esta sección.")
         return
+    notice = st.session_state.pop("action_notice", None)
+    if notice:
+        st.success(notice)
     if page == "Dashboard":
         dashboard()
     elif page == "Productos":
@@ -2118,6 +2949,8 @@ def main():
         settings_page(user)
     else:
         page_header("Configuración", "Preferencias de la aplicación")
+    if st.session_state.get("pending_confirmation"):
+        confirmation_dialog()
 
 
 main()

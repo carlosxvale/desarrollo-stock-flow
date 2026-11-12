@@ -117,6 +117,95 @@ def test_sale_rejects_insufficient_stock_without_partial_change(client):
     assert client.get("/products").json()[0]["quantity"] == 8
 
 
+def test_product_category_and_description_are_returned_in_catalog(client):
+    created = client.post(
+        "/products",
+        json={
+            "code": "P-DESC",
+            "name": "Audífonos",
+            "description": "Audífonos cómodos para escuchar música durante el día.",
+            "category_id": client.test_ids["category"],
+            "quantity": 3,
+            "unit_cost": 12,
+            "sale_price": 24,
+        },
+    )
+    assert created.status_code == 201
+
+    product = next(
+        item for item in client.get("/products").json() if item["id"] == created.json()["id"]
+    )
+    assert product["category"] == "Accesorios"
+    assert product["description"] == "Audífonos cómodos para escuchar música durante el día."
+
+
+def test_user_can_update_and_reload_own_profile(client):
+    updated = client.patch("/auth/me", json={"full_name": "Nombre actualizado"})
+    assert updated.status_code == 200
+    assert updated.json()["full_name"] == "Nombre actualizado"
+    assert updated.json()["profile_image_available"] is False
+
+    reloaded = client.get("/auth/me")
+    assert reloaded.status_code == 200
+    assert reloaded.json()["full_name"] == "Nombre actualizado"
+
+    other_user = client.get("/auth/me", headers=client.regular_headers)
+    assert other_user.status_code == 200
+    assert other_user.json()["full_name"] == "Usuario"
+    assert client.patch("/auth/me", json={"full_name": "  "}).status_code == 422
+
+
+def test_profile_image_persists_and_is_private_to_authenticated_user(client, tmp_path, monkeypatch):
+    from stockflow import main as main_module
+
+    monkeypatch.setattr(main_module, "profile_image_directory", lambda: tmp_path)
+    image = io.BytesIO()
+    Image.new("RGB", (24, 24), color="blue").save(image, format="PNG")
+
+    uploaded = client.post(
+        "/auth/me/image",
+        content=image.getvalue(),
+        headers={"Content-Type": "image/png"},
+    )
+    assert uploaded.status_code == 200
+    assert uploaded.json()["profile_image_available"] is True
+
+    profile = client.get("/auth/me")
+    assert profile.status_code == 200
+    assert profile.json()["profile_image_available"] is True
+    saved_image = client.get("/auth/me/image")
+    assert saved_image.status_code == 200
+    assert saved_image.headers["content-type"] == "image/webp"
+    assert Image.open(io.BytesIO(saved_image.content)).format == "WEBP"
+    with client.test_session() as db:
+        user = db.scalar(select(User).where(User.email == "admin@example.com"))
+        first_filename = user.profile_image_filename
+    assert (tmp_path / first_filename).is_file()
+
+    replacement = io.BytesIO()
+    Image.new("RGB", (32, 32), color="red").save(replacement, format="PNG")
+    replaced = client.post(
+        "/auth/me/image",
+        content=replacement.getvalue(),
+        headers={"Content-Type": "image/png"},
+    )
+    assert replaced.status_code == 200
+    with client.test_session() as db:
+        user = db.scalar(select(User).where(User.email == "admin@example.com"))
+        assert user.profile_image_filename != first_filename
+        assert (tmp_path / user.profile_image_filename).is_file()
+    assert not (tmp_path / first_filename).exists()
+
+    other_user_image = client.get("/auth/me/image", headers=client.regular_headers)
+    assert other_user_image.status_code == 404
+    invalid_image = client.post(
+        "/auth/me/image",
+        content=b"not an image",
+        headers={"Content-Type": "image/png"},
+    )
+    assert invalid_image.status_code == 422
+
+
 def test_sale_and_purchase_accept_multiple_distinct_products(client):
     first_product = client.test_ids["product"]
     second_product = client.post(
@@ -146,6 +235,10 @@ def test_sale_and_purchase_accept_multiple_distinct_products(client):
     sale_detail = client.get(f"/sales/{sale.json()['id']}")
     assert sale_detail.status_code == 200
     assert len(sale_detail.json()["items"]) == 2
+    sales = client.get("/sales").json()
+    assert len(sales) == 1
+    assert sales[0]["id"] == sale.json()["id"]
+    assert len(sales[0]["items"]) == 2
     quantities = {item["id"]: item["quantity"] for item in client.get("/products").json()}
     assert quantities[first_product] == 6
     assert quantities[second_product_id] == 2
@@ -234,6 +327,9 @@ def test_invoice_details_include_sale_and_purchase_line_items(client):
         },
     )
     assert purchase.status_code == 201
+    listed_purchase = client.get("/purchases")
+    assert listed_purchase.status_code == 200
+    assert listed_purchase.json()[0]["supplier"] == "Proveedor Uno"
     purchase_detail = client.get(f"/purchases/{purchase.json()['id']}")
     assert purchase_detail.status_code == 200
     assert purchase_detail.json()["supplier"] == "Proveedor Uno"
@@ -270,6 +366,40 @@ def test_purchase_receipt_retry_does_not_duplicate_inventory(client):
         m for m in movement_response if m["reason"] == f"Recepción de compra #{purchase_id}"
     ]
     assert len(purchase_movements) == 1
+
+
+def test_purchase_receipt_idempotency_key_cannot_be_reused_for_another_purchase(client):
+    product_id = client.test_ids["product"]
+    purchases = []
+    for invoice in ("RECEIPT-ONE", "RECEIPT-TWO"):
+        response = client.post(
+            "/purchases",
+            json={
+                "supplier_id": client.test_ids["supplier"],
+                "invoice_number": invoice,
+                "items": [{"product_id": product_id, "quantity": 1, "unit_cost": 8}],
+            },
+        )
+        assert response.status_code == 201
+        purchases.append(response.json()["id"])
+
+    first_detail = client.get(f"/purchases/{purchases[0]}").json()
+    receipt_key = "shared-receipt-attempt"
+    first_receipt = client.post(
+        f"/purchases/{purchases[0]}/receive",
+        json={"items": [{"item_id": first_detail["items"][0]["id"], "quantity": 1}]},
+        headers={"Idempotency-Key": receipt_key},
+    )
+    assert first_receipt.status_code == 200
+
+    second_detail = client.get(f"/purchases/{purchases[1]}").json()
+    second_receipt = client.post(
+        f"/purchases/{purchases[1]}/receive",
+        json={"items": [{"item_id": second_detail["items"][0]["id"], "quantity": 1}]},
+        headers={"Idempotency-Key": receipt_key},
+    )
+    assert second_receipt.status_code == 409
+    assert client.get("/products").json()[0]["quantity"] == 9
 
 
 def test_cancel_sale_creates_compensating_movement(client):
@@ -529,6 +659,33 @@ def test_regular_user_cannot_manage_suppliers_or_edit_customers(client):
     )
 
 
+def test_inactive_customers_and_suppliers_can_be_filtered(client):
+    supplier_id = client.test_ids["supplier"]
+    customer = client.post("/customers", json={"name": "Cliente para retirar"})
+    assert customer.status_code == 201
+    customer_id = customer.json()["id"]
+
+    inactive_supplier = client.put(
+        f"/suppliers/{supplier_id}",
+        json={"name": "Proveedor Uno", "active": False},
+    )
+    inactive_customer = client.put(
+        f"/customers/{customer_id}",
+        json={"name": "Cliente para retirar", "active": False},
+    )
+    assert inactive_supplier.status_code == inactive_customer.status_code == 200
+
+    assert client.get("/suppliers", params={"active": True}).json() == []
+    assert [item["id"] for item in client.get("/suppliers", params={"active": False}).json()] == [
+        supplier_id
+    ]
+    assert [item["id"] for item in client.get("/customers", params={"active": True}).json()] == []
+    assert [item["id"] for item in client.get("/customers", params={"active": False}).json()] == [
+        customer_id
+    ]
+    assert [item["id"] for item in client.get("/customers").json()] == [customer_id]
+
+
 def test_regular_user_cannot_receive_purchases_cancel_sales_or_view_reports(client):
     headers = client.regular_headers
     purchase = client.post(
@@ -723,7 +880,11 @@ def test_dashboard_and_reports_serialize_empty_and_persisted_data(client):
     empty_dashboard = client.get("/dashboard")
     assert empty_dashboard.status_code == 200
     assert empty_dashboard.json()["total_products"] == 1
+    assert Decimal(str(empty_dashboard.json()["inventory_value"])) == 80
+    assert empty_dashboard.json()["low_stock"] == 0
+    assert empty_dashboard.json()["out_of_stock"] == 0
     assert Decimal(str(empty_dashboard.json()["sales_today"])) == 0
+    assert Decimal(str(empty_dashboard.json()["estimated_profit_7_days"])) == 0
 
     sale = client.post(
         "/sales",
@@ -735,3 +896,6 @@ def test_dashboard_and_reports_serialize_empty_and_persisted_data(client):
     assert report.status_code == 200
     assert Decimal(str(report.json()["gross_revenue"])) == 20
     assert len(report.json()["sales"]) == 1
+    dashboard = client.get("/dashboard")
+    assert dashboard.status_code == 200
+    assert Decimal(str(dashboard.json()["estimated_profit_7_days"])) == 10

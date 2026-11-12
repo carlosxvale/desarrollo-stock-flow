@@ -15,7 +15,7 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
@@ -52,6 +52,7 @@ from stockflow.schemas import (
     PasswordResetConfirm,
     PasswordResetRequest,
     ProductIn,
+    ProfileUpdate,
     PurchaseIn,
     ReceiptIn,
     RegisterInput,
@@ -327,6 +328,123 @@ def me(user: User = Depends(get_current_user)) -> User:
     return user
 
 
+@app.patch("/auth/me", response_model=UserOut)
+def update_my_profile(
+    payload: ProfileUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    full_name = payload.full_name.strip()
+    if len(full_name) < 2:
+        raise HTTPException(status_code=422, detail="El nombre debe tener al menos 2 caracteres")
+    user.full_name = full_name
+    audit(db, user, "ACTUALIZAR_PERFIL", "users", user.id)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def profile_image_directory() -> Path:
+    return PROJECT_ROOT / "data" / "profile-images"
+
+
+@app.post("/auth/me/image")
+async def upload_my_profile_image(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, bool]:
+    content = bytearray()
+    async for chunk in request.stream():
+        content.extend(chunk)
+        if len(content) > MAX_PRODUCT_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="La imagen no puede superar los 5 MB")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            image = Image.open(io.BytesIO(content))
+            if image.format not in {"JPEG", "PNG", "WEBP"}:
+                raise HTTPException(status_code=415, detail="Usa una imagen JPG, PNG o WebP")
+            if image.width * image.height > MAX_PRODUCT_IMAGE_PIXELS:
+                raise HTTPException(
+                    status_code=413, detail="La imagen excede el máximo de 25 megapíxeles"
+                )
+            image.verify()
+            image = Image.open(io.BytesIO(content))
+            image.load()
+            image.thumbnail((600, 600), Image.Resampling.LANCZOS)
+            image = image.convert(
+                "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
+            )
+            output = io.BytesIO()
+            image.save(output, format="WEBP", quality=85, method=6)
+            normalized_image = output.getvalue()
+    except HTTPException:
+        raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        UnidentifiedImageError,
+    ) as error:
+        raise HTTPException(status_code=422, detail="El archivo no es una imagen válida") from error
+
+    directory = profile_image_directory()
+    filename = f"{uuid4().hex}.webp"
+    image_path = directory / filename
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        image_path.write_bytes(normalized_image)
+    except OSError as error:
+        logger.exception("No se pudo guardar la foto de perfil del usuario %s", user.id)
+        raise HTTPException(
+            status_code=500, detail="No se pudo guardar la foto de perfil"
+        ) from error
+
+    previous_filename = user.profile_image_filename
+    user.profile_image_filename = filename
+    try:
+        audit(db, user, "ACTUALIZAR_FOTO_PERFIL", "users", user.id)
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        try:
+            image_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("No se pudo limpiar la foto temporal del usuario %s", user.id)
+        logger.exception("No se pudo guardar la foto de perfil del usuario %s", user.id)
+        raise HTTPException(
+            status_code=500, detail="No se pudo guardar la foto de perfil"
+        ) from error
+
+    if previous_filename:
+        previous_path = directory / previous_filename
+        try:
+            previous_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("No se pudo eliminar la foto anterior del usuario %s", user.id)
+    return {"profile_image_available": True}
+
+
+@app.get("/auth/me/image")
+def get_my_profile_image(user: User = Depends(get_current_user)) -> FileResponse:
+    if not user.profile_image_filename:
+        raise HTTPException(status_code=404, detail="Todavía no tienes una foto de perfil")
+    directory = profile_image_directory().resolve()
+    image_path = (directory / user.profile_image_filename).resolve()
+    if image_path.parent != directory or image_path.suffix != ".webp":
+        logger.error("La referencia de foto de perfil del usuario %s no es válida", user.id)
+        raise HTTPException(status_code=404, detail="Foto de perfil no encontrada")
+    if not image_path.is_file():
+        logger.error("No se encontró la foto de perfil del usuario %s", user.id)
+        raise HTTPException(status_code=404, detail="Foto de perfil no encontrada")
+    return FileResponse(
+        image_path,
+        media_type="image/webp",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
 @app.get("/auth/requests", response_model=list[UserOut])
 def pending_users(_: User = Depends(require_admin), db: Session = Depends(get_db)) -> list[User]:
     return list(db.scalars(select(User).where(User.status == "PENDIENTE").order_by(User.id)))
@@ -487,9 +605,14 @@ def update_category(
 
 @app.get("/suppliers", response_model=None)
 def list_suppliers(
-    _: User = Depends(get_current_user), db: Session = Depends(get_db)
+    active: bool | None = None,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> list[Supplier]:
-    return list(db.scalars(select(Supplier).order_by(Supplier.name)))
+    query = select(Supplier)
+    if active is not None:
+        query = query.where(Supplier.active == active)
+    return list(db.scalars(query.order_by(Supplier.name)))
 
 
 @app.post("/suppliers", status_code=201, response_model=None)
@@ -511,9 +634,14 @@ def update_supplier(
 
 @app.get("/customers", response_model=None)
 def list_customers(
-    _: User = Depends(get_current_user), db: Session = Depends(get_db)
+    active: bool | None = None,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> list[Customer]:
-    return list(db.scalars(select(Customer).order_by(Customer.name)))
+    query = select(Customer)
+    if active is not None:
+        query = query.where(Customer.active == active)
+    return list(db.scalars(query.order_by(Customer.name)))
 
 
 @app.post("/customers", status_code=201, response_model=None)
@@ -1086,12 +1214,18 @@ def list_purchases(
         {
             "id": p.id,
             "supplier_id": p.supplier_id,
+            "supplier": supplier_name,
             "invoice_number": p.invoice_number,
             "status": p.status,
             "total": p.total,
             "created_at": p.created_at,
         }
-        for p in db.scalars(select(Purchase).order_by(Purchase.created_at.desc()).limit(500))
+        for p, supplier_name in db.execute(
+            select(Purchase, Supplier.name)
+            .join(Supplier, Supplier.id == Purchase.supplier_id)
+            .order_by(Purchase.created_at.desc())
+            .limit(500)
+        )
     ]
 
 
@@ -1103,21 +1237,31 @@ def receive_purchase(
     user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    previous_receipt = db.scalar(
-        select(PurchaseReceipt).where(PurchaseReceipt.idempotency_key == idempotency_key)
-    )
-    if previous_receipt:
-        existing_purchase = db.get(Purchase, previous_receipt.purchase_id)
-        return {"id": previous_receipt.purchase_id, "status": existing_purchase.status}
     purchase = db.scalar(
         select(Purchase)
         .where(Purchase.id == purchase_id)
-        .options(joinedload(Purchase.items))
         .with_for_update()
     )
     if purchase is None:
         raise HTTPException(status_code=404, detail="Compra no encontrada")
-    items = {item.id: item for item in purchase.items}
+    previous_receipt = db.scalar(
+        select(PurchaseReceipt).where(PurchaseReceipt.idempotency_key == idempotency_key)
+    )
+    if previous_receipt:
+        if previous_receipt.purchase_id != purchase.id:
+            raise HTTPException(
+                status_code=409,
+                detail="La clave de recepción ya se utilizó para otra compra",
+            )
+        return {"id": purchase.id, "status": purchase.status}
+    purchase_items = list(
+        db.scalars(
+            select(PurchaseItem)
+            .where(PurchaseItem.purchase_id == purchase.id)
+            .order_by(PurchaseItem.id)
+        )
+    )
+    items = {item.id: item for item in purchase_items}
     quantities: dict[int, int] = defaultdict(int)
     for receipt in payload.items:
         quantities[receipt.item_id] += receipt.quantity
@@ -1153,11 +1297,18 @@ def receive_purchase(
         )
     purchase.status = (
         "RECIBIDA"
-        if all(item.received_quantity == item.quantity for item in purchase.items)
+        if all(item.received_quantity == item.quantity for item in purchase_items)
         else "PARCIAL"
     )
     audit(db, user, "RECIBIR", "purchases", purchase.id)
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        logger.exception("No se pudo registrar la recepción de la compra %s", purchase_id)
+        raise HTTPException(
+            status_code=500, detail="No se pudo registrar la recepción de la compra"
+        ) from error
     return {"id": purchase.id, "status": purchase.status}
 
 
@@ -1325,7 +1476,29 @@ def create_expense(
 def dashboard(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
     now = datetime.now(UTC)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    products = list(db.scalars(select(Product).where(Product.active.is_(True))))
+    product_stats = db.execute(
+        select(
+            func.count(Product.id),
+            func.coalesce(func.sum(Product.quantity * Product.unit_cost), 0),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Product.quantity > 0)
+                            & (Product.quantity <= Product.minimum_stock),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((Product.quantity == 0, 1), else_=0)),
+                0,
+            ),
+        ).where(Product.active.is_(True))
+    ).one()
     sales_today = db.scalar(
         select(func.coalesce(func.sum(Sale.total), 0)).where(
             Sale.status == "CONFIRMADA", Sale.created_at >= day_start
@@ -1336,9 +1509,11 @@ def dashboard(_: User = Depends(get_current_user), db: Session = Depends(get_db)
             Purchase.created_at >= now - timedelta(days=30)
         )
     )
-    sales_week = db.scalars(
-        select(Sale).where(Sale.status == "CONFIRMADA", Sale.created_at >= now - timedelta(days=7))
-    ).all()
+    revenue_week = db.scalar(
+        select(func.coalesce(func.sum(Sale.total), 0)).where(
+            Sale.status == "CONFIRMADA", Sale.created_at >= now - timedelta(days=7)
+        )
+    )
     sale_costs = db.scalar(
         select(func.coalesce(func.sum(SaleItem.quantity * SaleItem.unit_cost), 0))
         .join(Sale)
@@ -1349,15 +1524,16 @@ def dashboard(_: User = Depends(get_current_user), db: Session = Depends(get_db)
             Expense.created_at >= now - timedelta(days=7)
         )
     )
-    revenue_week = sum((sale.total for sale in sales_week), Decimal("0"))
     return {
-        "total_products": len(products),
-        "inventory_value": sum((p.unit_cost * p.quantity for p in products), Decimal("0")),
-        "low_stock": sum(p.quantity > 0 and p.quantity <= p.minimum_stock for p in products),
-        "out_of_stock": sum(p.quantity == 0 for p in products),
+        "total_products": product_stats[0],
+        "inventory_value": product_stats[1],
+        "low_stock": product_stats[2],
+        "out_of_stock": product_stats[3],
         "sales_today": sales_today,
         "purchases_30_days": purchases_period,
-        "estimated_profit_7_days": revenue_week - Decimal(sale_costs or 0) - Decimal(expenses or 0),
+        "estimated_profit_7_days": (
+            Decimal(revenue_week or 0) - Decimal(sale_costs or 0) - Decimal(expenses or 0)
+        ),
         "top_products": top_products(db),
         "recent_movements": [
             {

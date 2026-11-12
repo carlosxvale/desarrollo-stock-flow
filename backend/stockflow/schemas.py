@@ -34,6 +34,11 @@ class UserOut(ORMModel):
     role: str
     status: str
     active: bool
+    profile_image_available: bool = False
+
+
+class ProfileUpdate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=160)
 
 
 class TokenOut(BaseModel):

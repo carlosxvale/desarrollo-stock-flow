@@ -66,6 +66,10 @@ a WebP y las guarda en `PRODUCT_IMAGE_DIR` (por defecto `data/product-images`). 
 persistir entre despliegues y respaldarse aparte del respaldo JSON. Si la API corre en un
 contenedor, monte un volumen persistente en esa ruta.
 
+Cada usuario puede actualizar su nombre y foto desde su perfil. Las fotos se validan y
+normalizan a WebP y se guardan por separado en `data/profile-images`; monte y respalde también
+esta carpeta de forma persistente para conservarlas entre reinicios y despliegues.
+
 ## Arquitectura
 
 - `backend/stockflow`: API, autenticación, modelos, esquemas, reglas y acceso a datos.
