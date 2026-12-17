@@ -10,7 +10,6 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.message import EmailMessage
 from pathlib import Path
-from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
@@ -390,45 +389,29 @@ async def upload_my_profile_image(
     ) as error:
         raise HTTPException(status_code=422, detail="El archivo no es una imagen válida") from error
 
-    directory = profile_image_directory()
-    filename = f"{uuid4().hex}.webp"
-    image_path = directory / filename
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        image_path.write_bytes(normalized_image)
-    except OSError as error:
-        logger.exception("No se pudo guardar la foto de perfil del usuario %s", user.id)
-        raise HTTPException(
-            status_code=500, detail="No se pudo guardar la foto de perfil"
-        ) from error
-
-    previous_filename = user.profile_image_filename
-    user.profile_image_filename = filename
+    user.profile_image_data = normalized_image
+    user.profile_image_filename = None
     try:
         audit(db, user, "ACTUALIZAR_FOTO_PERFIL", "users", user.id)
         db.commit()
     except SQLAlchemyError as error:
         db.rollback()
-        try:
-            image_path.unlink(missing_ok=True)
-        except OSError:
-            logger.exception("No se pudo limpiar la foto temporal del usuario %s", user.id)
         logger.exception("No se pudo guardar la foto de perfil del usuario %s", user.id)
         raise HTTPException(
             status_code=500, detail="No se pudo guardar la foto de perfil"
         ) from error
 
-    if previous_filename:
-        previous_path = directory / previous_filename
-        try:
-            previous_path.unlink(missing_ok=True)
-        except OSError:
-            logger.exception("No se pudo eliminar la foto anterior del usuario %s", user.id)
     return {"profile_image_available": True}
 
 
 @app.get("/auth/me/image")
-def get_my_profile_image(user: User = Depends(get_current_user)) -> FileResponse:
+def get_my_profile_image(user: User = Depends(get_current_user)) -> Response:
+    if user.profile_image_data:
+        return Response(
+            content=user.profile_image_data,
+            media_type="image/webp",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
     if not user.profile_image_filename:
         raise HTTPException(status_code=404, detail="Todavía no tienes una foto de perfil")
     directory = profile_image_directory().resolve()
@@ -704,7 +687,15 @@ def list_products(
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    query = select(Product).options(joinedload(Product.category), joinedload(Product.supplier))
+    query = select(
+        Product,
+        (
+            Product.image_data.is_not(None) | Product.image_filename.is_not(None)
+        ).label("image_available"),
+    ).options(
+        joinedload(Product.category),
+        joinedload(Product.supplier),
+    )
     if q:
         query = query.where((Product.name.ilike(f"%{q}%")) | (Product.code.ilike(f"%{q}%")))
     if category_id is not None:
@@ -728,12 +719,12 @@ def list_products(
             "unit_cost": p.unit_cost,
             "sale_price": p.sale_price,
             "active": p.active,
-            "image_available": p.image_filename is not None,
+            "image_available": image_available,
             "stock_status": "AGOTADO"
             if p.quantity == 0
             else ("STOCK BAJO" if p.quantity <= p.minimum_stock else "DISPONIBLE"),
         }
-        for p in db.scalars(query.order_by(Product.name))
+        for p, image_available in db.execute(query.order_by(Product.name))
     ]
 
 
@@ -792,36 +783,16 @@ async def upload_product_image(
     ) as error:
         raise HTTPException(status_code=422, detail="El archivo no es una imagen válida") from error
 
-    directory = product_image_directory()
-    filename = f"{uuid4().hex}.webp"
-    image_path = directory / filename
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        image_path.write_bytes(normalized_image)
-    except OSError as error:
-        logger.exception("No se pudo guardar la imagen del producto %s", product_id)
-        raise HTTPException(status_code=500, detail="No se pudo guardar la imagen") from error
-
-    previous_filename = product.image_filename
-    product.image_filename = filename
+    product.image_data = normalized_image
+    product.image_filename = None
     try:
         audit(db, admin, "ACTUALIZAR_IMAGEN", "products", product.id)
         db.commit()
     except SQLAlchemyError as error:
         db.rollback()
-        try:
-            image_path.unlink(missing_ok=True)
-        except OSError:
-            logger.exception("No se pudo limpiar la imagen temporal del producto %s", product_id)
-        logger.exception("No se pudo guardar la referencia de imagen del producto %s", product_id)
+        logger.exception("No se pudo guardar la imagen del producto %s", product_id)
         raise HTTPException(status_code=500, detail="No se pudo guardar la imagen") from error
 
-    if previous_filename:
-        previous_path = directory / previous_filename
-        try:
-            previous_path.unlink(missing_ok=True)
-        except OSError:
-            logger.exception("No se pudo eliminar la imagen anterior del producto %s", product_id)
     return {"product_id": product.id, "image_available": True}
 
 
@@ -830,10 +801,16 @@ def get_product_image(
     product_id: int,
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     product = db.get(Product, product_id)
     if product is None:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
+    if product.image_data:
+        return Response(
+            content=product.image_data,
+            media_type="image/webp",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
     if not product.image_filename:
         raise HTTPException(status_code=404, detail="El producto no tiene imagen")
 
@@ -902,10 +879,10 @@ def update_product(
         raise HTTPException(status_code=404, detail="Categoría no encontrada")
     if payload.supplier_id is not None and db.get(Supplier, payload.supplier_id) is None:
         raise HTTPException(status_code=404, detail="Proveedor no encontrado")
-    if not payload.active and product.quantity > 0:
+    if not payload.active and product.active and product.quantity > 0:
         raise HTTPException(
             status_code=409,
-            detail="Ajusta las existencias a cero antes de retirar el producto del inventario.",
+            detail="Retira el producto con la acción de eliminación para registrar su salida.",
         )
 
     data = payload.model_dump(exclude={"quantity"})
@@ -927,17 +904,32 @@ def archive_product(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> None:
-    product = db.get(Product, product_id)
+    product = db.scalar(select(Product).where(Product.id == product_id).with_for_update())
     if product is None:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
+    if not product.active:
+        return
     if product.quantity > 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Ajusta las existencias a cero antes de retirar el producto del inventario.",
+        db.add(
+            InventoryMovement(
+                product_id=product.id,
+                movement_type="SALIDA",
+                quantity=-product.quantity,
+                reason="Retiro del inventario por eliminación del producto",
+                user_id=admin.id,
+            )
         )
+        product.quantity = 0
     product.active = False
     audit(db, admin, "RETIRAR", "products", product.id)
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        logger.exception("No se pudo retirar el producto %s del inventario", product_id)
+        raise HTTPException(
+            status_code=500, detail="No se pudo retirar el producto del inventario"
+        ) from error
 
 
 @app.post("/inventory/movements", status_code=201, response_model=None)
@@ -1170,7 +1162,7 @@ def create_purchase(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Purchase:
-    if not db.get(Supplier, payload.supplier_id):
+    if payload.supplier_id is not None and not db.get(Supplier, payload.supplier_id):
         raise HTTPException(status_code=404, detail="Proveedor no encontrado")
     product_ids = {line.product_id for line in payload.items}
     if len(product_ids) != len(payload.items):
@@ -1215,7 +1207,7 @@ def list_purchases(
         {
             "id": p.id,
             "supplier_id": p.supplier_id,
-            "supplier": supplier_name,
+            "supplier": supplier_name or "Sin proveedor",
             "invoice_number": p.invoice_number,
             "status": p.status,
             "total": p.total,
@@ -1223,7 +1215,7 @@ def list_purchases(
         }
         for p, supplier_name in db.execute(
             select(Purchase, Supplier.name)
-            .join(Supplier, Supplier.id == Purchase.supplier_id)
+            .outerjoin(Supplier, Supplier.id == Purchase.supplier_id)
             .order_by(Purchase.created_at.desc())
             .limit(500)
         )
@@ -1284,6 +1276,14 @@ def receive_purchase(
         product = db.scalar(select(Product).where(Product.id == item.product_id).with_for_update())
         if product is None:
             raise HTTPException(status_code=404, detail="Producto de la compra no encontrado")
+        if not product.active:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "No se puede recibir una compra de un producto retirado; "
+                    "reactívelo primero."
+                ),
+            )
         item.received_quantity += quantity
         product.quantity += quantity
         product.unit_cost = item.unit_cost
@@ -1324,10 +1324,10 @@ def get_purchase(
     )
     if purchase is None:
         raise HTTPException(status_code=404, detail="Compra no encontrada")
-    supplier = db.get(Supplier, purchase.supplier_id)
+    supplier = db.get(Supplier, purchase.supplier_id) if purchase.supplier_id is not None else None
     return {
         "id": purchase.id,
-        "supplier": supplier.name if supplier else "Proveedor",
+        "supplier": supplier.name if supplier else "Sin proveedor",
         "invoice_number": purchase.invoice_number,
         "status": purchase.status,
         "total": purchase.total,

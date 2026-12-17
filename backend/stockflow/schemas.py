@@ -130,7 +130,7 @@ class PurchaseLineIn(BaseModel):
 
 
 class PurchaseIn(BaseModel):
-    supplier_id: int
+    supplier_id: int | None = None
     invoice_number: str | None = None
     notes: str | None = None
     items: list[PurchaseLineIn] = Field(min_length=1)

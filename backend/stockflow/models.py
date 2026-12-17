@@ -6,6 +6,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    LargeBinary,
     Numeric,
     String,
     Text,
@@ -28,6 +29,9 @@ class User(Base):
     status: Mapped[str] = mapped_column(String(20), default="PENDIENTE")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     profile_image_filename: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    profile_image_data: Mapped[bytes | None] = mapped_column(
+        LargeBinary, nullable=True, deferred=True
+    )
     password_reset_token_hash: Mapped[str | None] = mapped_column(
         String(64), nullable=True, unique=True, index=True
     )
@@ -41,7 +45,7 @@ class User(Base):
 
     @property
     def profile_image_available(self) -> bool:
-        return self.profile_image_filename is not None
+        return self.profile_image_data is not None or self.profile_image_filename is not None
 
 
 class Category(Base):
@@ -108,6 +112,7 @@ class Product(Base):
     sale_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     image_filename: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    image_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
     category: Mapped[Category | None] = relationship()
     supplier: Mapped[Supplier | None] = relationship()
 
@@ -161,7 +166,7 @@ class Purchase(Base):
     __tablename__ = "purchases"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    supplier_id: Mapped[int] = mapped_column(ForeignKey("suppliers.id"))
+    supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id"), nullable=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     invoice_number: Mapped[str | None] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(String(20), default="PENDIENTE")

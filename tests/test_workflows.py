@@ -155,10 +155,7 @@ def test_user_can_update_and_reload_own_profile(client):
     assert client.patch("/auth/me", json={"full_name": "  "}).status_code == 422
 
 
-def test_profile_image_persists_and_is_private_to_authenticated_user(client, tmp_path, monkeypatch):
-    from stockflow import main as main_module
-
-    monkeypatch.setattr(main_module, "profile_image_directory", lambda: tmp_path)
+def test_profile_image_persists_in_database_and_is_private_to_authenticated_user(client):
     image = io.BytesIO()
     Image.new("RGB", (24, 24), color="blue").save(image, format="PNG")
 
@@ -179,8 +176,9 @@ def test_profile_image_persists_and_is_private_to_authenticated_user(client, tmp
     assert Image.open(io.BytesIO(saved_image.content)).format == "WEBP"
     with client.test_session() as db:
         user = db.scalar(select(User).where(User.email == "admin@example.com"))
-        first_filename = user.profile_image_filename
-    assert (tmp_path / first_filename).is_file()
+        first_image = user.profile_image_data
+        assert first_image == saved_image.content
+        assert user.profile_image_filename is None
 
     replacement = io.BytesIO()
     Image.new("RGB", (32, 32), color="red").save(replacement, format="PNG")
@@ -192,9 +190,8 @@ def test_profile_image_persists_and_is_private_to_authenticated_user(client, tmp
     assert replaced.status_code == 200
     with client.test_session() as db:
         user = db.scalar(select(User).where(User.email == "admin@example.com"))
-        assert user.profile_image_filename != first_filename
-        assert (tmp_path / user.profile_image_filename).is_file()
-    assert not (tmp_path / first_filename).exists()
+        assert user.profile_image_data != first_image
+        assert user.profile_image_filename is None
 
     other_user_image = client.get("/auth/me/image", headers=client.regular_headers)
     assert other_user_image.status_code == 404
@@ -267,9 +264,39 @@ def test_sale_and_purchase_accept_multiple_distinct_products(client):
     assert len(detail.json()["items"]) == 2
 
 
-def test_admin_can_archive_only_products_without_remaining_stock(client):
+def test_admin_can_retire_products_with_stock_and_preserves_history(client):
     product_id = client.test_ids["product"]
-    assert client.delete(f"/products/{product_id}").status_code == 409
+    purchase = client.post(
+        "/purchases",
+        json={"items": [{"product_id": product_id, "quantity": 3, "unit_cost": 8}]},
+    )
+    purchase_item_id = client.get(f"/purchases/{purchase.json()['id']}").json()["items"][0]["id"]
+    sale = client.post(
+        "/sales",
+        json={"items": [{"product_id": product_id, "quantity": 2}]},
+        headers={"Idempotency-Key": "sale-before-retirement"},
+    )
+    assert sale.status_code == 201
+
+    retired = client.delete(f"/products/{product_id}")
+    assert retired.status_code == 204
+    product = next(item for item in client.get("/products").json() if item["id"] == product_id)
+    assert product["active"] is False
+    assert product["quantity"] == 0
+    assert client.get(f"/sales/{sale.json()['id']}").json()["items"][0]["product"] == "Mouse"
+    retirement_movement = next(
+        movement
+        for movement in client.get("/inventory/movements").json()
+        if movement["reason"] == "Retiro del inventario por eliminación del producto"
+    )
+    assert retirement_movement["type"] == "SALIDA"
+    assert retirement_movement["quantity"] == -6
+    receipt = client.post(
+        f"/purchases/{purchase.json()['id']}/receive",
+        json={"items": [{"item_id": purchase_item_id, "quantity": 3}]},
+        headers={"Idempotency-Key": "receipt-after-retirement"},
+    )
+    assert receipt.status_code == 409
 
     response = client.post(
         "/products",
@@ -279,7 +306,11 @@ def test_admin_can_archive_only_products_without_remaining_stock(client):
     empty_product_id = response.json()["id"]
     archived = client.delete(f"/products/{empty_product_id}")
     assert archived.status_code == 204
-    assert client.get("/products", params={"active": False}).json()[0]["active"] is False
+    inactive_products = client.get("/products", params={"active": False}).json()
+    assert any(
+        item["id"] == empty_product_id and item["active"] is False
+        for item in inactive_products
+    )
     assert client.delete(
         f"/products/{empty_product_id}", headers=client.regular_headers
     ).status_code == 403
@@ -345,6 +376,24 @@ def test_invoice_details_include_sale_and_purchase_line_items(client):
     assert purchase_detail.json()["total"] == "24.00"
     assert purchase_detail.json()["items"][0]["product"] == "Mouse"
     assert purchase_detail.json()["items"][0]["unit_cost"] == "8.00"
+
+
+def test_purchase_can_be_created_without_a_supplier(client):
+    purchase = client.post(
+        "/purchases",
+        json={"items": [{"product_id": client.test_ids["product"], "quantity": 2, "unit_cost": 8}]},
+    )
+    assert purchase.status_code == 201
+    assert purchase.json()["supplier_id"] is None
+
+    listed = next(
+        item for item in client.get("/purchases").json() if item["id"] == purchase.json()["id"]
+    )
+    assert listed["supplier"] == "Sin proveedor"
+
+    detail = client.get(f"/purchases/{purchase.json()['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["supplier"] == "Sin proveedor"
 
 
 def test_sale_invoice_detail_returns_not_found_for_unknown_sale(client):
@@ -470,8 +519,7 @@ def test_admin_can_approve_only_supported_roles(client):
     assert approved.json()["role"] == "EMPLEADO"
 
 
-def test_product_images_are_validated_normalized_and_admin_only(client, monkeypatch, tmp_path):
-    monkeypatch.setattr("stockflow.main.settings.product_image_dir", str(tmp_path))
+def test_product_images_are_validated_stored_in_database_and_admin_only(client):
     image = io.BytesIO()
     Image.new("RGB", (32, 24), color="blue").save(image, format="PNG")
 
@@ -483,6 +531,10 @@ def test_product_images_are_validated_normalized_and_admin_only(client, monkeypa
     assert upload.status_code == 201
     assert upload.json()["image_available"] is True
     assert client.get("/products").json()[0]["image_available"] is True
+    with client.test_session() as db:
+        product = db.get(Product, client.test_ids["product"])
+        assert product.image_data is not None
+        assert product.image_filename is None
 
     downloaded = client.get(f"/products/{client.test_ids['product']}/image")
     assert downloaded.status_code == 200
@@ -504,8 +556,7 @@ def test_product_images_are_validated_normalized_and_admin_only(client, monkeypa
     assert denied.status_code == 403
 
 
-def test_product_image_upload_enforces_size_limit(client, monkeypatch, tmp_path):
-    monkeypatch.setattr("stockflow.main.settings.product_image_dir", str(tmp_path))
+def test_product_image_upload_enforces_size_limit(client):
     response = client.post(
         f"/products/{client.test_ids['product']}/image",
         content=b"x" * (5 * 1024 * 1024 + 1),

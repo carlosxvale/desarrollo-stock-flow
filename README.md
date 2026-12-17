@@ -69,22 +69,27 @@ restaura respaldos. Aplique las migraciones antes de iniciar la versión nueva:
 `uv run alembic upgrade head`.
 
 Las imágenes de productos aceptan JPG, PNG y WebP de hasta 5 MB. La API las valida, las normaliza
-a WebP y las guarda en `PRODUCT_IMAGE_DIR` (por defecto `data/product-images`). Esta carpeta debe
-persistir entre despliegues y respaldarse aparte del respaldo JSON. Si la API corre en un
-contenedor, monte un volumen persistente en esa ruta.
+a WebP y guarda las nuevas cargas directamente en PostgreSQL, incluidas en el respaldo de la base
+de datos. Las referencias a imágenes guardadas anteriormente en `PRODUCT_IMAGE_DIR` (por defecto
+`data/product-images`) siguen siendo compatibles mientras esos archivos existan.
 
 Cada usuario puede actualizar su nombre y foto desde su perfil. Las fotos se validan y
-normalizan a WebP y se guardan por separado en `PROFILE_IMAGE_DIR` (por defecto
-`data/profile-images`); monte y respalde también esta carpeta de forma persistente para
-conservarlas entre reinicios y despliegues.
+normalizan a WebP y las nuevas cargas se guardan en PostgreSQL. Las referencias a fotos
+anteriores en `PROFILE_IMAGE_DIR` (por defecto `data/profile-images`) siguen siendo compatibles
+mientras esos archivos existan.
+
+Las compras pueden registrarse sin proveedor. Al retirar un producto con existencias, el sistema
+registra una salida por el saldo restante, lo desactiva y conserva el producto y sus movimientos
+para mantener las ventas y compras históricas.
 
 ## Despliegue en Streamlit Cloud, Render y Supabase
 
 El repositorio incluye `render.yaml` para desplegar la API en Render y `requirements.txt`
 para instalar la aplicación en Streamlit Community Cloud. La configuración de Render crea
-un servicio Starter con un disco persistente para imágenes; el disco y el servicio pueden
-tener costo. Si ya existe un servicio en Render, actualice sus comandos y variables allí en
-vez de crear un segundo servicio desde el Blueprint.
+un servicio Starter con un disco persistente que mantiene compatibilidad con imágenes guardadas
+anteriormente en archivos; las nuevas imágenes se guardan en PostgreSQL. El disco y el servicio
+pueden tener costo. Si ya existe un servicio en Render, actualice sus comandos y variables allí
+en vez de crear un segundo servicio desde el Blueprint.
 
 1. En Supabase, cree un proyecto y copie la cadena de conexión PostgreSQL (use el pooler
    de sesión si su entorno lo requiere). En Render, configure `DATABASE_URL` como

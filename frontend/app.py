@@ -917,12 +917,15 @@ def products_page():
                         ):
                             request_confirmation(
                                 "Retirar producto",
-                                "El producto dejará de estar disponible y se conservará "
-                                "su historial.",
+                                "El producto dejará de estar disponible. Sus existencias "
+                                "se registrarán como una salida y el historial se conservará.",
                                 "archive_product",
                                 {"product_id": product["id"]},
                                 confirm_label="Retirar producto",
-                                details=[{"Producto": product["name"]}],
+                                details=[
+                                    {"Producto": product["name"]},
+                                    {"Existencias que saldrán": product["quantity"]},
+                                ],
                                 danger=True,
                             )
             selected_product_id = st.session_state.get("product_edit_id")
@@ -1789,7 +1792,7 @@ def sales_page():
 
 
 def purchases_page():
-    page_header("Compras", "Registra pedidos a proveedores y confirma su recepción")
+    page_header("Compras", "Registra compras, con proveedor opcional, y confirma su recepción")
     suppliers = api("GET", "/suppliers", params={"active": True}) or []
     products = api("GET", "/products", params={"active": True}) or []
     product_line_controls("purchase")
@@ -1797,16 +1800,16 @@ def purchases_page():
         required_fields_note()
         supplier_map = {s["name"]: s["id"] for s in suppliers}
         supplier = st.selectbox(
-            required_label("Proveedor"), list(supplier_map) or ["Sin proveedores"]
+            "Proveedor (opcional)", ["—"] + list(supplier_map)
         )
         invoice = st.text_input("Número de factura")
         lines = product_line_editor("purchase", products, include_cost=True)
         submitted = st.form_submit_button(
             "Registrar compra",
             type="primary",
-            disabled=not suppliers or not products,
+            disabled=not products,
         )
-    if submitted and supplier in supplier_map and lines:
+    if submitted and lines:
         if len({line["product_id"] for line in lines}) != len(lines):
             st.error("Selecciona cada producto una sola vez en la compra.")
             return
@@ -1814,7 +1817,7 @@ def purchases_page():
             "POST",
             "/purchases",
             json={
-                "supplier_id": supplier_map[supplier],
+                "supplier_id": supplier_map.get(supplier),
                 "invoice_number": invoice or None,
                 "items": lines,
             },
@@ -2646,7 +2649,7 @@ def execute_confirmation(action: str, payload: dict) -> tuple[bool, str]:
         result = api("DELETE", f"/products/{payload['product_id']}")
         if result is None:
             return False, ""
-        return True, "Producto retirado con éxito; se conserva el historial."
+        return True, "Producto retirado; existencias ajustadas y se conserva el historial."
     if action == "update_product":
         result = api(
             "PUT",
