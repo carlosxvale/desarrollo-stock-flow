@@ -11,3 +11,4 @@ __pycache__/
 stockflow.db
 data/product-images/
 data/profile-images/
+.streamlit/secrets.toml

@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     smtp_starttls: bool = True
     password_reset_cooldown_seconds: int = Field(default=60, gt=0)
     product_image_dir: str = "data/product-images"
+    profile_image_dir: str = "data/profile-images"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

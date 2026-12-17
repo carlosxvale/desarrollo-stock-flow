@@ -206,6 +206,14 @@ def test_profile_image_persists_and_is_private_to_authenticated_user(client, tmp
     assert invalid_image.status_code == 422
 
 
+def test_profile_image_directory_uses_configured_location(tmp_path, monkeypatch):
+    from stockflow import main as main_module
+
+    monkeypatch.setattr(main_module.settings, "profile_image_dir", str(tmp_path))
+
+    assert main_module.profile_image_directory() == tmp_path
+
+
 def test_sale_and_purchase_accept_multiple_distinct_products(client):
     first_product = client.test_ids["product"]
     second_product = client.post(

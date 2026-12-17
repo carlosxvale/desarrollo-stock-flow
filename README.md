@@ -74,8 +74,38 @@ persistir entre despliegues y respaldarse aparte del respaldo JSON. Si la API co
 contenedor, monte un volumen persistente en esa ruta.
 
 Cada usuario puede actualizar su nombre y foto desde su perfil. Las fotos se validan y
-normalizan a WebP y se guardan por separado en `data/profile-images`; monte y respalde también
-esta carpeta de forma persistente para conservarlas entre reinicios y despliegues.
+normalizan a WebP y se guardan por separado en `PROFILE_IMAGE_DIR` (por defecto
+`data/profile-images`); monte y respalde también esta carpeta de forma persistente para
+conservarlas entre reinicios y despliegues.
+
+## Despliegue en Streamlit Cloud, Render y Supabase
+
+El repositorio incluye `render.yaml` para desplegar la API en Render y `requirements.txt`
+para instalar la aplicación en Streamlit Community Cloud. La configuración de Render crea
+un servicio Starter con un disco persistente para imágenes; el disco y el servicio pueden
+tener costo. Si ya existe un servicio en Render, actualice sus comandos y variables allí en
+vez de crear un segundo servicio desde el Blueprint.
+
+1. En Supabase, cree un proyecto y copie la cadena de conexión PostgreSQL (use el pooler
+   de sesión si su entorno lo requiere). En Render, configure `DATABASE_URL` como
+   `postgresql+psycopg://...` y añada `?sslmode=require` a la cadena. Codifique caracteres
+   especiales de usuario o contraseña como URL-encoding.
+2. Despliegue la API desde el repositorio en Render con `render.yaml`. El comando de
+   predespliegue aplica las migraciones. `JWT_SECRET_KEY` se genera automáticamente y las
+   imágenes se guardan bajo el disco persistente `/var/data`.
+3. En la consola de Render, abra Shell para el servicio y ejecute
+   `python -m stockflow.create_admin` una vez para crear el primer administrador.
+4. En Streamlit Community Cloud, despliegue `frontend/app.py` desde este repositorio y
+   configure el secreto `API_URL` con la URL pública de Render, por ejemplo:
+   `https://stockflow-api-w9jx.onrender.com`. El ejemplo local está en
+   `.streamlit/secrets.toml.example`; no suba `secrets.toml`.
+5. Si habilita recuperación de contraseña o notificaciones, configure las variables SMTP
+   en Render y `APP_BASE_URL` con la URL pública de Streamlit. Sin SMTP, esas funciones no
+   pueden enviar correos.
+
+Verifique `https://<servicio>.onrender.com/health` y `/docs` y, desde la interfaz, inicie
+sesión con el administrador inicial. El endpoint de salud confirma que la API responde; no
+valida por sí solo las credenciales de Supabase.
 
 ## Arquitectura
 

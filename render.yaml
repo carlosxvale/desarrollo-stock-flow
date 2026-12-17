@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: stockflow-api
+    runtime: python
+    plan: starter
+    buildCommand: pip install .
+    preDeployCommand: alembic upgrade head
+    startCommand: uvicorn stockflow.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: stockflow-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: APP_BASE_URL
+        value: https://desarrollo-stock-flow-8sin86zfhkcc4anvsibapj.streamlit.app
+      - key: PRODUCT_IMAGE_DIR
+        value: /var/data/product-images
+      - key: PROFILE_IMAGE_DIR
+        value: /var/data/profile-images
+      - key: SMTP_HOST
+        value: ""
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USERNAME
+        value: ""
+      - key: SMTP_FROM_EMAIL
+        value: ""
+      - key: SMTP_STARTTLS
+        value: "true"

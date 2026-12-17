@@ -16,7 +16,11 @@ import httpx
 import streamlit as st
 from PIL import Image, ImageDraw
 
-API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
+try:
+    API_URL = os.getenv("API_URL") or st.secrets["API_URL"]
+except (FileNotFoundError, KeyError):
+    API_URL = "http://127.0.0.1:8001"
+API_URL = str(API_URL).rstrip("/")
 API_GET_CACHE_TTL_SECONDS = 2.0
 API_BINARY_CACHE_TTL_SECONDS = 60.0
 API_GET_CACHE_MAX_ENTRIES = 128

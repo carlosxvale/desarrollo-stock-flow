@@ -345,7 +345,8 @@ def update_my_profile(
 
 
 def profile_image_directory() -> Path:
-    return PROJECT_ROOT / "data" / "profile-images"
+    directory = Path(settings.profile_image_dir)
+    return directory if directory.is_absolute() else PROJECT_ROOT / directory
 
 
 @app.post("/auth/me/image")
