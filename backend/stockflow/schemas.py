@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 
 class ORMModel(BaseModel):
@@ -123,10 +123,32 @@ class SaleIn(BaseModel):
     items: list[SaleLineIn] = Field(min_length=1)
 
 
+class PurchaseNewProductIn(BaseModel):
+    code: str = Field(min_length=1, max_length=60)
+    name: str = Field(min_length=1, max_length=160)
+    category_id: int | None = None
+    sale_price: Decimal = Field(ge=0)
+
+    @field_validator("code", "name")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("El código y el nombre son obligatorios")
+        return value
+
+
 class PurchaseLineIn(BaseModel):
-    product_id: int
+    product_id: int | None = None
+    new_product: PurchaseNewProductIn | None = None
     quantity: int = Field(gt=0)
     unit_cost: Decimal = Field(ge=0)
+
+    @model_validator(mode="after")
+    def validate_product_source(self):
+        if (self.product_id is None) == (self.new_product is None):
+            raise ValueError("Selecciona un producto existente o ingresa uno nuevo")
+        return self
 
 
 class PurchaseIn(BaseModel):

@@ -466,6 +466,103 @@ def test_purchase_can_be_created_without_a_supplier(client):
     assert detail.json()["supplier"] == "Sin proveedor"
 
 
+def test_purchase_can_create_multiple_new_products_and_add_stock_on_receipt(client):
+    retired = client.delete(f"/products/{client.test_ids['product']}")
+    assert retired.status_code == 204
+    assert client.get("/products", params={"active": True}).json() == []
+
+    purchase = client.post(
+        "/purchases",
+        json={
+            "supplier_id": client.test_ids["supplier"],
+            "invoice_number": "NEW-PRODUCTS-1",
+            "items": [
+                {
+                    "new_product": {
+                        "code": "NEW-001",
+                        "name": "Audífonos",
+                        "category_id": client.test_ids["category"],
+                        "sale_price": 25,
+                    },
+                    "quantity": 3,
+                    "unit_cost": 12,
+                },
+                {
+                    "new_product": {
+                        "code": "NEW-002",
+                        "name": "Base para portátil",
+                        "sale_price": 50,
+                    },
+                    "quantity": 2,
+                    "unit_cost": 20,
+                },
+            ],
+        },
+    )
+    assert purchase.status_code == 201
+    detail = client.get(f"/purchases/{purchase.json()['id']}").json()
+    assert [item["product"] for item in detail["items"]] == [
+        "Audífonos",
+        "Base para portátil",
+    ]
+
+    products = {
+        product["code"]: product
+        for product in client.get("/products", params={"active": True}).json()
+    }
+    assert products["NEW-001"]["quantity"] == 0
+    assert products["NEW-002"]["quantity"] == 0
+    assert products["NEW-001"]["category"] == "Accesorios"
+    assert products["NEW-002"]["category"] is None
+
+    receipt = client.post(
+        f"/purchases/{purchase.json()['id']}/receive",
+        json={
+            "items": [
+                {"item_id": item["id"], "quantity": item["pending_quantity"]}
+                for item in detail["items"]
+            ]
+        },
+        headers={"Idempotency-Key": "new-products-receipt"},
+    )
+    assert receipt.status_code == 200
+    assert receipt.json()["status"] == "RECIBIDA"
+
+    products = {
+        product["code"]: product
+        for product in client.get("/products", params={"active": True}).json()
+    }
+    assert products["NEW-001"]["quantity"] == 3
+    assert products["NEW-001"]["unit_cost"] == "12.00"
+    assert products["NEW-002"]["quantity"] == 2
+    assert products["NEW-002"]["unit_cost"] == "20.00"
+
+
+def test_employee_cannot_create_products_from_a_purchase(client):
+    response = client.post(
+        "/purchases",
+        json={
+            "items": [
+                {
+                    "new_product": {
+                        "code": "EMPLOYEE-NEW",
+                        "name": "Producto no autorizado",
+                        "sale_price": 10,
+                    },
+                    "quantity": 1,
+                    "unit_cost": 5,
+                }
+            ]
+        },
+        headers=client.regular_headers,
+    )
+    assert response.status_code == 403
+    assert not any(
+        product["code"] == "EMPLOYEE-NEW"
+        for product in client.get("/products").json()
+    )
+
+
 def test_sale_invoice_detail_returns_not_found_for_unknown_sale(client):
     assert client.get("/sales/999").status_code == 404
 

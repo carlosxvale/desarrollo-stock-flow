@@ -1193,17 +1193,43 @@ def create_purchase(
 ) -> Purchase:
     if payload.supplier_id is not None and not db.get(Supplier, payload.supplier_id):
         raise HTTPException(status_code=404, detail="Proveedor no encontrado")
-    product_ids = {line.product_id for line in payload.items}
-    if len(product_ids) != len(payload.items):
-        raise HTTPException(status_code=422, detail="No repita productos en la misma compra")
-    products = {
-        p.id: p
-        for p in db.scalars(
-            select(Product).where(Product.id.in_(product_ids), Product.active.is_(True))
+    new_product_lines = [line for line in payload.items if line.new_product is not None]
+    if new_product_lines and user.role != "ADMIN_TOTAL":
+        raise HTTPException(
+            status_code=403,
+            detail="Solo un administrador puede crear productos desde una compra",
         )
-    }
+
+    existing_product_lines = [line for line in payload.items if line.product_id is not None]
+    product_ids = {line.product_id for line in existing_product_lines}
+    if len(product_ids) != len(existing_product_lines):
+        raise HTTPException(status_code=422, detail="No repita productos en la misma compra")
+    products = {}
+    if product_ids:
+        products = {
+            product.id: product
+            for product in db.scalars(
+                select(Product).where(
+                    Product.id.in_(product_ids),
+                    Product.active.is_(True),
+                )
+            )
+        }
     if len(products) != len(product_ids):
         raise HTTPException(status_code=404, detail="Producto no encontrado o inactivo")
+
+    new_codes = [line.new_product.code for line in new_product_lines]
+    if len(set(new_codes)) != len(new_codes):
+        raise HTTPException(status_code=409, detail="No repita códigos de producto en la compra")
+    if new_codes and db.scalar(select(Product.id).where(Product.code.in_(new_codes))) is not None:
+        raise HTTPException(status_code=409, detail="El código de producto ya existe")
+    for line in new_product_lines:
+        if (
+            line.new_product.category_id is not None
+            and db.get(Category, line.new_product.category_id) is None
+        ):
+            raise HTTPException(status_code=404, detail="Categoría no encontrada")
+
     total = sum((line.unit_cost * line.quantity for line in payload.items), Decimal("0"))
     purchase = Purchase(
         supplier_id=payload.supplier_id,
@@ -1212,19 +1238,45 @@ def create_purchase(
         notes=payload.notes,
         total=total,
     )
-    purchase.items = [
-        PurchaseItem(
-            product_id=line.product_id,
-            quantity=line.quantity,
-            unit_cost=line.unit_cost,
-        )
-        for line in payload.items
-    ]
-    db.add(purchase)
-    db.flush()
-    audit(db, user, "CREAR", "purchases", purchase.id)
-    db.commit()
-    db.refresh(purchase)
+    resolved_products = []
+    try:
+        for line in payload.items:
+            if line.new_product is None:
+                resolved_products.append(products[line.product_id])
+                continue
+            product = Product(
+                code=line.new_product.code,
+                name=line.new_product.name,
+                category_id=line.new_product.category_id,
+                supplier_id=payload.supplier_id,
+                quantity=0,
+                unit_cost=line.unit_cost,
+                sale_price=line.new_product.sale_price,
+            )
+            db.add(product)
+            db.flush()
+            audit(db, user, "CREAR", "products", product.id)
+            resolved_products.append(product)
+
+        purchase.items = [
+            PurchaseItem(
+                product=product,
+                quantity=line.quantity,
+                unit_cost=line.unit_cost,
+            )
+            for line, product in zip(payload.items, resolved_products, strict=True)
+        ]
+        db.add(purchase)
+        db.flush()
+        audit(db, user, "CREAR", "purchases", purchase.id)
+        db.commit()
+        db.refresh(purchase)
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="El código de uno de los productos ya existe",
+        ) from error
     return purchase
 
 

@@ -81,9 +81,11 @@ normalizan a WebP y las nuevas cargas se guardan en PostgreSQL. Las referencias 
 anteriores en `PROFILE_IMAGE_DIR` (por defecto `data/profile-images`) siguen siendo compatibles
 mientras esos archivos existan.
 
-Las compras pueden registrarse sin proveedor. Al retirar un producto con existencias, el sistema
-registra una salida por el saldo restante, lo desactiva y conserva el producto y sus movimientos
-para mantener las ventas y compras históricas.
+Las compras pueden registrarse sin proveedor y contener varios productos. Un administrador puede
+crear productos nuevos desde la compra; estos aparecen en el catálogo sin existencias hasta
+confirmar la recepción. Al retirar un producto con existencias, el sistema registra una salida
+por el saldo restante, lo desactiva y conserva el producto y sus movimientos para mantener las
+ventas y compras históricas.
 
 ## Despliegue en Streamlit Cloud, Render y Supabase
 

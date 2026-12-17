@@ -1846,6 +1846,123 @@ def product_line_controls(key: str) -> None:
         st.rerun()
 
 
+def purchase_line_editor(
+    products: list[dict], categories: list[dict], *, allow_new_products: bool
+) -> list[dict]:
+    count_key = "purchase_line_count"
+    st.session_state.setdefault(count_key, 1)
+    if not products and not allow_new_products:
+        st.info(
+            "No hay productos activos para agregar. "
+            "Solicita a un administrador que registre uno."
+        )
+        return []
+
+    product_options = {f"{p['code']} · {p['name']}": p for p in products}
+    category_options = {"Sin categoría": None}
+    category_options.update({category["name"]: category["id"] for category in categories})
+    lines = []
+
+    for index in range(st.session_state[count_key]):
+        can_select_new = allow_new_products
+        mode_options = (
+            ["Producto del catálogo", "Nuevo producto"]
+            if products and can_select_new
+            else ["Producto del catálogo"]
+            if products
+            else ["Nuevo producto"]
+        )
+        mode = (
+            st.selectbox(
+                f"Tipo de producto {index + 1}",
+                mode_options,
+                key=f"purchase-line-mode-{index}",
+            )
+            if len(mode_options) > 1
+            else mode_options[0]
+        )
+
+        if mode == "Producto del catálogo":
+            columns = st.columns([3, 1, 1.5])
+            selected = columns[0].selectbox(
+                required_label(f"Producto {index + 1}"),
+                list(product_options),
+                key=f"purchase-line-product-{index}",
+            )
+            product = product_options[selected]
+            quantity = columns[1].number_input(
+                required_label("Cantidad"),
+                min_value=1,
+                step=1,
+                key=f"purchase-line-quantity-{index}",
+            )
+            unit_cost = columns[2].number_input(
+                required_label("Costo unitario"),
+                min_value=0.0,
+                value=float(product["unit_cost"]),
+                step=100.0,
+                key=f"purchase-line-cost-{index}-{product['id']}",
+            )
+            lines.append(
+                {
+                    "product_id": product["id"],
+                    "quantity": quantity,
+                    "unit_cost": unit_cost,
+                }
+            )
+            continue
+
+        st.markdown(f"**Datos del producto nuevo {index + 1}**")
+        identity = st.columns([1, 2, 2])
+        code = identity[0].text_input(
+            required_label("Código"),
+            max_chars=60,
+            key=f"purchase-line-code-{index}",
+        )
+        name = identity[1].text_input(
+            required_label("Nombre"),
+            max_chars=160,
+            key=f"purchase-line-name-{index}",
+        )
+        category = identity[2].selectbox(
+            "Categoría (opcional)",
+            list(category_options),
+            key=f"purchase-line-category-{index}",
+        )
+        prices = st.columns(3)
+        sale_price = prices[0].number_input(
+            required_label("Precio de venta"),
+            min_value=0.0,
+            step=100.0,
+            key=f"purchase-line-sale-price-{index}",
+        )
+        quantity = prices[1].number_input(
+            required_label("Cantidad"),
+            min_value=1,
+            step=1,
+            key=f"purchase-line-quantity-{index}",
+        )
+        unit_cost = prices[2].number_input(
+            required_label("Costo unitario de compra"),
+            min_value=0.0,
+            step=100.0,
+            key=f"purchase-line-cost-{index}",
+        )
+        lines.append(
+            {
+                "new_product": {
+                    "code": code.strip(),
+                    "name": name.strip(),
+                    "category_id": category_options[category],
+                    "sale_price": sale_price,
+                },
+                "quantity": quantity,
+                "unit_cost": unit_cost,
+            }
+        )
+    return lines
+
+
 def reset_product_lines(key: str) -> None:
     st.session_state[f"{key}_line_count"] = 1
     for widget_key in list(st.session_state):
@@ -2046,22 +2163,54 @@ def purchases_page():
     page_header("Compras", "Registra compras, con proveedor opcional, y confirma su recepción")
     suppliers = api("GET", "/suppliers", params={"active": True}) or []
     products = api("GET", "/products", params={"active": True}) or []
+    categories = api("GET", "/categories") or []
+    can_create_new_products = st.session_state.get("user", {}).get("role") == "ADMIN_TOTAL"
+    if can_create_new_products:
+        st.info(
+            "Puedes registrar productos nuevos aquí. Se agregarán al catálogo con existencias "
+            "en cero; el inventario aumentará al confirmar la recepción."
+        )
     product_line_controls("purchase")
-    with st.form("purchase"):
-        required_fields_note()
-        supplier_map = {s["name"]: s["id"] for s in suppliers}
-        supplier = st.selectbox(
-            "Proveedor (opcional)", ["—"] + list(supplier_map)
-        )
-        invoice = st.text_input("Número de factura")
-        lines = product_line_editor("purchase", products, include_cost=True)
-        submitted = st.form_submit_button(
-            "Registrar compra",
-            type="primary",
-            disabled=not products,
-        )
+    supplier_map = {s["name"]: s["id"] for s in suppliers}
+    supplier = st.selectbox(
+        "Proveedor (opcional)",
+        ["—"] + list(supplier_map),
+        key="purchase-supplier",
+    )
+    invoice = st.text_input("Número de factura", key="purchase-invoice")
+    lines = purchase_line_editor(
+        products,
+        categories,
+        allow_new_products=can_create_new_products,
+    )
+    submitted = st.button(
+        "Registrar compra",
+        type="primary",
+        disabled=not lines,
+    )
     if submitted and lines:
-        if len({line["product_id"] for line in lines}) != len(lines):
+        incomplete_products = [
+            index + 1
+            for index, line in enumerate(lines)
+            if "new_product" in line
+            and (not line["new_product"]["code"] or not line["new_product"]["name"])
+        ]
+        if incomplete_products:
+            st.error(
+                "Completa el código y el nombre de cada producto nuevo "
+                f"(línea(s): {', '.join(map(str, incomplete_products))})."
+            )
+            return
+        product_by_id = {product["id"]: product for product in products}
+        line_codes = [
+            (
+                line["new_product"]["code"]
+                if "new_product" in line
+                else product_by_id[line["product_id"]]["code"]
+            ).casefold()
+            for line in lines
+        ]
+        if len(set(line_codes)) != len(line_codes):
             st.error("Selecciona cada producto una sola vez en la compra.")
             return
         result = api(
@@ -2074,14 +2223,25 @@ def purchases_page():
             },
         )
         if result:
-            st.session_state["last_purchase_notice"] = result["id"]
+            st.session_state["last_purchase_notice"] = {
+                "id": result["id"],
+                "new_product_count": sum("new_product" in line for line in lines),
+            }
             reset_product_lines("purchase")
+            st.session_state.pop("purchase-supplier", None)
+            st.session_state.pop("purchase-invoice", None)
             st.rerun()
-    purchase_notice_id = st.session_state.pop("last_purchase_notice", None)
-    if purchase_notice_id is not None:
-        st.success(
-            f"Compra exitosa. Compra #{purchase_notice_id} registrada; pendiente de recepción."
+    purchase_notice = st.session_state.pop("last_purchase_notice", None)
+    if purchase_notice is not None:
+        message = (
+            f"Compra #{purchase_notice['id']} registrada; pendiente de recepción."
         )
+        if purchase_notice["new_product_count"]:
+            message += (
+                f" Se agregaron {purchase_notice['new_product_count']} producto(s) al catálogo; "
+                "sus existencias aumentarán al confirmar la recepción."
+            )
+        st.success(message)
     st.subheader("Historial de compras")
     purchases = api("GET", "/purchases")
     if purchases is not None:
