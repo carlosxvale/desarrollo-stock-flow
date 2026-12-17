@@ -39,6 +39,9 @@ editar productos, modificar existencias, administrar proveedores y categorías, 
 anular ventas, cambiar datos de clientes, gestionar cuentas, cambiar la configuración y consultar
 o exportar reportes financieros.
 
+La sesión permanece iniciada al recargar la página en la misma pestaña. Se cierra tras cinco
+minutos sin actividad; cerrar la pestaña también elimina la sesión guardada en el navegador.
+
 ## Recuperación de contraseña
 
 Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` y `SMTP_FROM_EMAIL` en

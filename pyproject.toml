@@ -14,7 +14,7 @@ dependencies = [
     "pydantic-settings>=2.3",
     "pyjwt>=2.8",
     "sqlalchemy>=2.0",
-    "streamlit>=1.36",
+    "streamlit>=1.57",
     "uvicorn[standard]>=0.30",
 ]
 

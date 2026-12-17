@@ -14,7 +14,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
@@ -23,6 +23,7 @@ from stockflow.database import Base, get_db
 from stockflow.models import (
     AppSettings,
     AuditLog,
+    AuthSession,
     Category,
     Customer,
     Expense,
@@ -61,6 +62,7 @@ from stockflow.schemas import (
     UserOut,
 )
 from stockflow.security import (
+    SESSION_IDLE_TIMEOUT_MINUTES,
     create_access_token,
     get_current_user,
     hash_password,
@@ -175,6 +177,7 @@ def app_settings_response(app_settings: AppSettings) -> dict:
         "smtp_port": settings.smtp_port,
         "smtp_starttls": settings.smtp_starttls,
         "jwt_expire_minutes": settings.jwt_expire_minutes,
+        "session_idle_timeout_minutes": SESSION_IDLE_TIMEOUT_MINUTES,
         "password_reset_expire_minutes": settings.password_reset_expire_minutes,
         "password_reset_cooldown_seconds": settings.password_reset_cooldown_seconds,
     }
@@ -235,7 +238,33 @@ def login(payload: LoginInput, db: Session = Depends(get_db)) -> dict:
         raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos")
     if user.status != "APROBADA" or not user.active:
         raise HTTPException(status_code=403, detail="La cuenta está pendiente o suspendida")
-    return {"access_token": create_access_token(user), "user": user}
+    now = datetime.now(UTC)
+    db.execute(delete(AuthSession).where(AuthSession.last_activity_at < now - timedelta(days=1)))
+    session_id = secrets.token_urlsafe(32)
+    db.add(AuthSession(id=session_id, user_id=user.id, last_activity_at=now))
+    db.commit()
+    return {"access_token": create_access_token(user, session_id), "user": user}
+
+
+@app.post("/auth/heartbeat")
+def refresh_auth_session(
+    request: Request, user: User = Depends(get_current_user)
+) -> dict[str, str]:
+    return {
+        "access_token": create_access_token(user, request.state.auth_session_id),
+    }
+
+
+@app.post("/auth/logout", status_code=204)
+def logout(
+    request: Request,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    auth_session = db.get(AuthSession, request.state.auth_session_id)
+    if auth_session is not None:
+        db.delete(auth_session)
+        db.commit()
 
 
 @app.post("/auth/password-reset/request")

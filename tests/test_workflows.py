@@ -14,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from stockflow.database import Base, get_db
 from stockflow.main import app
-from stockflow.models import AppSettings, Category, Product, Supplier, User
+from stockflow.models import AppSettings, AuthSession, Category, Product, Supplier, User
 from stockflow.security import create_access_token, hash_password
 
 
@@ -46,6 +46,23 @@ def client():
         supplier = Supplier(name="Proveedor Uno")
         db.add_all([admin, regular_user, category, supplier])
         db.flush()
+        admin_session_id = "admin-test-session"
+        regular_session_id = "regular-test-session"
+        now = datetime.now(UTC)
+        db.add_all(
+            [
+                AuthSession(
+                    id=admin_session_id,
+                    user_id=admin.id,
+                    last_activity_at=now,
+                ),
+                AuthSession(
+                    id=regular_session_id,
+                    user_id=regular_user.id,
+                    last_activity_at=now,
+                ),
+            ]
+        )
         product = Product(
             code="P-100",
             name="Mouse",
@@ -58,8 +75,8 @@ def client():
         )
         db.add(product)
         db.commit()
-        token = create_access_token(admin)
-        regular_token = create_access_token(regular_user)
+        token = create_access_token(admin, admin_session_id)
+        regular_token = create_access_token(regular_user, regular_session_id)
         ids = {
             "product": product.id,
             "supplier": supplier.id,
@@ -81,6 +98,59 @@ def client():
     app.dependency_overrides.clear()
     Base.metadata.drop_all(engine)
     engine.dispose()
+
+
+def test_authenticated_session_expires_after_five_minutes_of_inactivity(client):
+    with client.test_session() as db:
+        auth_session = db.get(AuthSession, "admin-test-session")
+        auth_session.last_activity_at = datetime.now(UTC) - timedelta(minutes=5, seconds=1)
+        db.commit()
+
+    expired = client.get("/auth/me")
+    assert expired.status_code == 401
+    with client.test_session() as db:
+        assert db.get(AuthSession, "admin-test-session") is None
+
+
+def test_heartbeat_renews_token_and_logout_revokes_session(client):
+    renewed = client.post("/auth/heartbeat")
+    assert renewed.status_code == 200
+    token = renewed.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/auth/me", headers=headers).status_code == 200
+
+    logout = client.post("/auth/logout", headers=headers)
+    assert logout.status_code == 204
+    assert client.get("/auth/me", headers=headers).status_code == 401
+
+
+def test_authenticated_session_is_valid_before_five_minutes_inactivity(client):
+    with client.test_session() as db:
+        auth_session = db.get(AuthSession, "admin-test-session")
+        auth_session.last_activity_at = datetime.now(UTC) - timedelta(minutes=4, seconds=59)
+        db.commit()
+
+    assert client.get("/auth/me").status_code == 200
+
+
+def test_login_creates_a_tracked_session(client):
+    response = client.post(
+        "/auth/login",
+        json={"email": "admin@example.com", "password": "safe-password"},
+    )
+    assert response.status_code == 200
+    token = response.json()["access_token"]
+    user_id = response.json()["user"]["id"]
+
+    assert client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).status_code == 200
+    with client.test_session() as db:
+        sessions = db.scalars(
+            select(AuthSession).where(AuthSession.user_id == user_id)
+        ).all()
+        assert len(sessions) == 2
 
 
 def test_order_does_not_change_stock(client):

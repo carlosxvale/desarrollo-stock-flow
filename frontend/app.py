@@ -24,6 +24,171 @@ API_URL = str(API_URL).rstrip("/")
 API_GET_CACHE_TTL_SECONDS = 2.0
 API_BINARY_CACHE_TTL_SECONDS = 60.0
 API_GET_CACHE_MAX_ENTRIES = 128
+AUTH_STORAGE_KEY = "stockflow-auth-storage"
+AUTH_STORAGE_JS = """
+const STORAGE_KEY = "stockflow-auth-session-v1";
+const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+const HEARTBEAT_INTERVAL_MS = 60 * 1000;
+const instances = new WeakMap();
+
+function readStoredAuth() {
+  const raw = sessionStorage.getItem(STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    sessionStorage.removeItem(STORAGE_KEY);
+    return null;
+  }
+}
+
+export default function (component) {
+  const { data, parentElement, setStateValue } = component;
+  let instance = instances.get(parentElement);
+
+  if (!instance) {
+    instance = {
+      token: null,
+      lastActivity: 0,
+      lastStoredAt: 0,
+      lastHeartbeat: 0,
+      heartbeat: 0,
+      expiryTimer: null,
+      initialized: false,
+    };
+
+    const publish = (expired = false) => {
+      setStateValue("auth", {
+        ready: true,
+        token: instance.token,
+        expired,
+        heartbeat: instance.heartbeat,
+      });
+    };
+
+    const save = () => {
+      if (!instance.token) return;
+      sessionStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ token: instance.token, lastActivity: instance.lastActivity }),
+      );
+      instance.lastStoredAt = Date.now();
+    };
+
+    const clear = (expired) => {
+      window.clearTimeout(instance.expiryTimer);
+      instance.token = null;
+      instance.lastActivity = 0;
+      instance.lastStoredAt = 0;
+      instance.lastHeartbeat = 0;
+      instance.heartbeat = 0;
+      sessionStorage.removeItem(STORAGE_KEY);
+      publish(expired);
+    };
+
+    const scheduleExpiry = () => {
+      window.clearTimeout(instance.expiryTimer);
+      if (!instance.token) return;
+      const remaining = IDLE_TIMEOUT_MS - (Date.now() - instance.lastActivity);
+      instance.expiryTimer = window.setTimeout(
+        () => clear(true),
+        Math.max(0, remaining),
+      );
+    };
+
+    const activate = (token, lastActivity = Date.now(), notifyPython = false) => {
+      instance.token = token;
+      instance.lastActivity = lastActivity;
+      instance.lastStoredAt = Date.now();
+      instance.lastHeartbeat = Date.now();
+      instance.initialized = true;
+      save();
+      scheduleExpiry();
+      if (notifyPython) publish();
+    };
+
+    const onActivity = () => {
+      if (!instance.token) return;
+      const now = Date.now();
+      if (now - instance.lastActivity >= IDLE_TIMEOUT_MS) {
+        clear(true);
+        return;
+      }
+      instance.lastActivity = now;
+      if (now - instance.lastStoredAt >= 1000) save();
+      scheduleExpiry();
+      if (now - instance.lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+        instance.lastHeartbeat = now;
+        instance.heartbeat += 1;
+        publish();
+      }
+    };
+
+    const restore = () => {
+      const stored = readStoredAuth();
+      const now = Date.now();
+      if (
+        stored &&
+        typeof stored.token === "string" &&
+        Number.isFinite(stored.lastActivity) &&
+        stored.lastActivity <= now &&
+        now - stored.lastActivity < IDLE_TIMEOUT_MS
+      ) {
+        activate(stored.token, stored.lastActivity, true);
+        return;
+      }
+      if (stored) {
+        clear(true);
+        return;
+      }
+      instance.initialized = true;
+      publish();
+    };
+
+    document.addEventListener("pointerdown", onActivity, true);
+    document.addEventListener("pointermove", onActivity, { capture: true, passive: true });
+    document.addEventListener("keydown", onActivity, true);
+    document.addEventListener("touchstart", onActivity, { capture: true, passive: true });
+    window.addEventListener("scroll", onActivity, { capture: true, passive: true });
+
+    instance.applyData = (nextData) => {
+      if (nextData?.clearSession) {
+        instance.initialized = true;
+        clear(false);
+        return;
+      }
+      if (nextData?.token && nextData.token !== instance.token) {
+        activate(nextData.token);
+        return;
+      }
+      if (!instance.initialized) restore();
+      else if (instance.token) {
+        if (Date.now() - instance.lastActivity >= IDLE_TIMEOUT_MS) clear(true);
+        else scheduleExpiry();
+      }
+    };
+
+    instance.cleanup = () => {
+      window.clearTimeout(instance.expiryTimer);
+      document.removeEventListener("pointerdown", onActivity, true);
+      document.removeEventListener("pointermove", onActivity, true);
+      document.removeEventListener("keydown", onActivity, true);
+      document.removeEventListener("touchstart", onActivity, true);
+      window.removeEventListener("scroll", onActivity, true);
+    };
+    instances.set(parentElement, instance);
+  }
+
+  instance.applyData(data);
+  return instance.cleanup;
+}
+"""
+_AUTH_STORAGE_COMPONENT = st.components.v2.component(
+    "stockflow_auth_storage",
+    html="<span hidden></span>",
+    js=AUTH_STORAGE_JS,
+)
 NAV = [
     (":material/dashboard:", "Dashboard"),
     (":material/inventory_2:", "Inventario"),
@@ -418,6 +583,16 @@ def api_client() -> httpx.Client:
     return httpx.Client(timeout=httpx.Timeout(8.0, connect=2.0))
 
 
+def clear_authentication() -> None:
+    st.session_state.pop("token", None)
+    st.session_state.pop("user", None)
+    st.session_state.pop("auth_last_heartbeat", None)
+    st.session_state["auth_clear_requested"] = True
+    st.session_state.pop("api_get_cache", None)
+    st.session_state.pop("api_binary_cache", None)
+    st.rerun()
+
+
 def api(method: str, path: str, **kwargs):
     headers = kwargs.pop("headers", {})
     method = method.upper()
@@ -450,6 +625,8 @@ def api(method: str, path: str, **kwargs):
         st.error("No se pudo conectar con el servidor. Verifica que esté disponible.")
         return None
     if response.is_error:
+        if response.status_code == 401 and token:
+            clear_authentication()
         st.error(api_error_message(response), icon=":material/error:")
         return None
     if response.status_code == 204 or not response.content:
@@ -514,6 +691,8 @@ def api_binary(path: str) -> bytes | None:
         st.error("No se pudo conectar con el servidor. Verifica que esté disponible.")
         return None
     if response.is_error:
+        if response.status_code == 401 and token:
+            clear_authentication()
         st.error(api_error_message(response), icon=":material/error:")
         return None
     content = response.content
@@ -526,6 +705,77 @@ def api_binary(path: str) -> bytes | None:
 def set_login_action(action: str) -> None:
     st.session_state.login_action = action
     st.query_params["access"] = action
+
+
+def initialize_authentication() -> bool:
+    component_state = st.session_state.get(AUTH_STORAGE_KEY, {})
+    stored_auth = (
+        component_state.get("auth", {})
+        if isinstance(component_state, dict)
+        else {}
+    )
+    if stored_auth.get("expired"):
+        st.session_state.pop("token", None)
+        st.session_state.pop("user", None)
+        st.session_state["auth_clear_requested"] = True
+
+    clear_requested = bool(st.session_state.pop("auth_clear_requested", False))
+    if clear_requested:
+        st.session_state.pop(AUTH_STORAGE_KEY, None)
+
+    component_result = _AUTH_STORAGE_COMPONENT(
+        key=AUTH_STORAGE_KEY,
+        data={
+            "token": st.session_state.get("token"),
+            "clearSession": clear_requested,
+        },
+        default={
+            "auth": {
+                "ready": False,
+                "token": None,
+                "expired": False,
+                "heartbeat": 0,
+            }
+        },
+        on_auth_change=lambda: None,
+    )
+    auth_state = component_result.auth
+    if clear_requested:
+        return False
+    if not auth_state or not auth_state.get("ready"):
+        st.info("Comprobando la sesión...")
+        st.stop()
+    if auth_state.get("expired"):
+        st.session_state.pop("token", None)
+        st.session_state.pop("user", None)
+        st.session_state["auth_clear_requested"] = True
+        st.rerun()
+
+    token = st.session_state.get("token")
+    if not token and auth_state.get("token"):
+        token = auth_state["token"]
+        st.session_state.token = token
+        user = api("GET", "/auth/me")
+        if user is None:
+            st.stop()
+        st.session_state.user = user
+    if not token:
+        return False
+    if not st.session_state.get("user"):
+        user = api("GET", "/auth/me")
+        if user is None:
+            st.stop()
+        st.session_state.user = user
+
+    heartbeat = int(auth_state.get("heartbeat", 0))
+    last_heartbeat = int(st.session_state.get("auth_last_heartbeat", 0))
+    if heartbeat > last_heartbeat:
+        st.session_state.auth_last_heartbeat = heartbeat
+        refreshed = api("POST", "/auth/heartbeat")
+        if refreshed:
+            st.session_state.token = refreshed["access_token"]
+            st.rerun()
+    return True
 
 
 def required_label(label: str) -> str:
@@ -652,6 +902,7 @@ def login_view():
                     if result:
                         st.session_state.token = result["access_token"]
                         st.session_state.user = result["user"]
+                        st.session_state.auth_last_heartbeat = 0
                         st.rerun()
                 st.markdown(
                     "<div class='login-divider'>OTRAS OPCIONES</div>",
@@ -2477,7 +2728,9 @@ def settings_page(user: dict):
     elif section == "security":
         page_header("Seguridad", "Políticas activas para acceso y recuperación")
         cols = st.columns(3)
-        cols[0].metric("Vigencia de sesión", f"{config['jwt_expire_minutes']} min")
+        cols[0].metric(
+            "Cierre por inactividad", f"{config['session_idle_timeout_minutes']} min"
+        )
         cols[1].metric(
             "Vigencia de recuperación", f"{config['password_reset_expire_minutes']} min"
         )
@@ -2786,7 +3039,7 @@ def profile_dialog() -> None:
 
 
 def main():
-    if not st.session_state.get("token"):
+    if not initialize_authentication():
         login_view()
         return
     user = st.session_state.get("user", {})
@@ -2815,8 +3068,8 @@ def main():
                 f"{user.get('full_name', 'Usuario')} · {role_label(user.get('role', ''))}"
             )
         if st.button("Cerrar sesión", width="stretch"):
-            st.session_state.clear()
-            st.rerun()
+            if api("POST", "/auth/logout") is not None:
+                clear_authentication()
     page = selected
     placeholders = {
         "Dashboard": "Buscar productos por nombre o código",
