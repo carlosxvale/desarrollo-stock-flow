@@ -22,6 +22,13 @@ permisos y transacciones de negocio viven en FastAPI.
 5. Inicie la API: `uv run uvicorn stockflow.main:app --app-dir backend --reload`.
 6. En otra terminal, inicie Streamlit: `uv run streamlit run frontend/app.py`.
 
+## Inicio rápido en Windows
+
+Ejecute `.\start-stockflow.ps1` desde PowerShell. El script aplica las migraciones pendientes,
+inicia la API y Streamlit, verifica que ambos respondan y abre la aplicación en el navegador.
+La base local persistente es `stockflow-preview.db`; no requiere PostgreSQL ni Docker.
+La API usa `http://127.0.0.1:8001` y Streamlit usa `http://127.0.0.1:8501`.
+
 La API interactiva queda disponible en `/docs`. Configure `API_URL` para conectar la interfaz.
 Las cuentas nuevas solo pueden solicitar acceso y permanecen pendientes hasta la aprobación
 de un administrador total. Hay dos roles: **Administrador total** y **Empleado**. El rol
