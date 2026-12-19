@@ -1620,6 +1620,7 @@ def create_order(
                 "available": quantity_for_api(
                     product.quantity, "KG" if product.unit_type == "PESO" else "UNIDAD"
                 ),
+                "unit": "KG" if product.unit_type == "PESO" else "UNIDAD",
                 "sufficient": product.quantity >= quantities[product.id],
             }
             for product in products

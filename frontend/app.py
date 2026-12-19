@@ -1296,7 +1296,9 @@ def products_page():
                     max_upload_size=5,
                     key="new-product-image",
                 )
-                submitted = st.form_submit_button("Guardar producto", type="primary")
+                submitted = st.form_submit_button(
+                    "Guardar producto", type="primary", width="stretch"
+                )
         if submitted:
             if not description.strip():
                 st.error("Escribe una descripción para el producto.")
@@ -1440,7 +1442,9 @@ def render_product_editor(
                 f"Existencias actuales: {product_stock_label(edit_product)}. "
                 "Para cambiarlas, registra un movimiento de inventario."
             )
-        save_edit = st.form_submit_button("Guardar cambios", type="primary")
+        save_edit = st.form_submit_button(
+            "Guardar cambios", type="primary", width="stretch"
+        )
     if save_edit:
         product_data = {
             "code": code,
@@ -1524,7 +1528,9 @@ def render_directory_editor(
             value=record.get("active", True),
             key=f"edit-directory-{path}-{record['id']}-active",
         )
-        submitted = st.form_submit_button("Guardar cambios", type="primary")
+        submitted = st.form_submit_button(
+            "Guardar cambios", type="primary", width="stretch"
+        )
     if submitted:
         clean = {key: value or None for key, value in values.items()}
         clean["active"] = active
@@ -1664,7 +1670,9 @@ def directory_page(
                         if kind == "text"
                         else st.text_area(field_label)
                     )
-                submitted = st.form_submit_button("Guardar", type="primary")
+                submitted = st.form_submit_button(
+                    "Guardar", type="primary", width="stretch"
+                )
             if submitted:
                 clean = {key: value or None for key, value in values.items()}
                 if "active" not in clean:
@@ -1804,7 +1812,9 @@ def movements_page(show_title: bool = True):
                 format="%.3f" if weighted else "%d",
             )
             reason = st.text_input(required_label("Motivo"))
-            submitted = st.form_submit_button("Registrar movimiento", type="primary")
+            submitted = st.form_submit_button(
+                "Registrar movimiento", type="primary", width="stretch"
+            )
         if submitted and selected in labels:
             if len(reason.strip()) < 3:
                 st.error("Describe el motivo con al menos 3 caracteres.")
@@ -1872,8 +1882,7 @@ def product_line_editor(
     labels = list(product_options)
     lines = []
     for index in range(st.session_state[count_key]):
-        weighted = False
-        columns = st.columns([3, 1, 1] if include_cost else [3, 1])
+        columns = st.columns([2.5, 1, 1, 1.5] if include_cost else [3, 1, 1])
         selected = columns[0].selectbox(
             required_label(f"Producto {index + 1}"),
             labels,
@@ -1881,32 +1890,43 @@ def product_line_editor(
         )
         product = product_options[selected]
         weighted = product.get("unit_type") == "PESO"
-        unit = "UNIDAD"
-        quantity_column_index = 1
-        cost_column_index = 2
-        if weighted:
-            columns = st.columns([2.5, 0.8, 1, 1.5] if include_cost else [3, 0.8, 1])
-            unit = columns[1].selectbox(
-                "Unidad",
-                ["KG", "LB"],
-                key=f"{key}-line-unit-{index}",
-            )
-            quantity_column_index = 2
-            cost_column_index = 3
-        quantity = columns[quantity_column_index].number_input(
-            required_label("Cantidad"),
+        unit_options = ["KG", "LB"] if weighted else ["UNIDAD"]
+        unit = columns[1].selectbox(
+            required_label("Vender por"),
+            unit_options,
+            format_func=lambda value: {
+                "UNIDAD": "Unidad",
+                "KG": "Kilogramos (kg)",
+                "LB": "Libras (lb)",
+            }[value],
+            disabled=not weighted,
+            key=f"{key}-line-unit-{index}",
+        )
+        quantity = columns[2].number_input(
+            required_label(f"Cantidad ({unit.lower()})"),
             min_value=0.001 if weighted else 1,
             step=0.1 if weighted else 1,
             format="%.3f" if weighted else "%d",
             key=f"{key}-line-quantity-{index}",
         )
         line = {"product_id": product["id"], "quantity": quantity, "unit": unit}
+        unit_price = (
+            product["sale_price_per_kg"]
+            if unit == "KG"
+            else product["sale_price_per_lb"]
+            if unit == "LB"
+            else product["sale_price"]
+        )
+        st.caption(
+            f"Disponible: {product_stock_label(product)} · "
+            f"Precio por {unit.lower()}: {money(unit_price)}"
+        )
         if include_cost:
             default_cost = Decimal(str(product["unit_cost"]))
             if weighted and unit == "LB":
                 default_cost *= POUNDS_TO_KILOGRAMS
             cost_unit = "libra" if unit == "LB" else "kilo" if weighted else "unidad"
-            line["unit_cost"] = columns[cost_column_index].number_input(
+            line["unit_cost"] = columns[3].number_input(
                 required_label(f"Costo por {cost_unit}"),
                 min_value=0.0,
                 value=float(default_cost),
@@ -2386,17 +2406,34 @@ def sales_page():
     customers = api("GET", "/customers", params={"active": True}) or []
     customer_map = {customer["name"]: customer["id"] for customer in customers}
     product_line_controls("sale")
-    with st.form("sale"):
+    with st.container(border=True):
+        st.markdown("**Productos de la venta**")
         required_fields_note()
         lines = product_line_editor("sale", products)
-        customer = st.selectbox("Cliente", ["Venta mostrador"] + list(customer_map))
-        payment = st.selectbox("Método de pago", ["Efectivo", "Tarjeta", "Transferencia", "Otro"])
-        discount = st.number_input("Descuento autorizado", min_value=0.0, step=100.0)
-        notes = st.text_input("Observaciones")
-        submitted = st.form_submit_button(
-            "Confirmar venta",
+        sale_columns = st.columns(2)
+        customer = sale_columns[0].selectbox(
+            "Cliente",
+            ["Venta mostrador"] + list(customer_map),
+            key="sale-customer",
+        )
+        payment = sale_columns[1].selectbox(
+            "Método de pago",
+            ["Efectivo", "Tarjeta", "Transferencia", "Otro"],
+            key="sale-payment",
+        )
+        discount = st.number_input(
+            "Descuento autorizado",
+            min_value=0.0,
+            step=100.0,
+            key="sale-discount",
+        )
+        notes = st.text_input("Observaciones", key="sale-notes")
+        submitted = st.button(
+            "Revisar venta",
             type="primary",
+            width="stretch",
             disabled=not products,
+            key="review-sale",
         )
     if submitted and lines:
         if len({line["product_id"] for line in lines}) != len(lines):
@@ -2520,7 +2557,7 @@ def sales_page():
                     danger=True,
                 )
     st.subheader("Pedidos")
-    with st.form("order"):
+    with st.container(border=True):
         required_fields_note()
         order_products = api("GET", "/products") or []
         order_customers = api("GET", "/customers", params={"active": True}) or []
@@ -2531,10 +2568,24 @@ def sales_page():
             list(options) or ["Sin productos"],
             key="order-product",
         )
+        selected_product = options.get(product)
+        weighted_order = selected_product and selected_product.get("unit_type") == "PESO"
+        unit = st.selectbox(
+            required_label("Solicitar por"),
+            ["KG", "LB"] if weighted_order else ["UNIDAD"],
+            format_func=lambda value: {
+                "UNIDAD": "Unidad",
+                "KG": "Kilogramos (kg)",
+                "LB": "Libras (lb)",
+            }[value],
+            disabled=not weighted_order,
+            key="order-unit",
+        )
         requested = st.number_input(
-            required_label("Cantidad solicitada"),
-            min_value=1,
-            step=1,
+            required_label(f"Cantidad solicitada ({unit.lower()})"),
+            min_value=0.001 if weighted_order else 1,
+            step=0.1 if weighted_order else 1,
+            format="%.3f" if weighted_order else "%d",
             key="order-quantity",
         )
         customer = st.selectbox(
@@ -2542,14 +2593,25 @@ def sales_page():
             ["Venta mostrador"] + list(customer_options),
             key="order-customer",
         )
-        order_submit = st.form_submit_button("Crear pedido pendiente")
+        order_submit = st.button(
+            "Crear pedido pendiente",
+            type="primary",
+            width="stretch",
+            key="create-order",
+        )
     if order_submit and product in options:
         result = api(
             "POST",
             "/orders",
             json={
                 "customer_id": customer_options.get(customer),
-                "items": [{"product_id": options[product]["id"], "quantity": requested}],
+                "items": [
+                    {
+                        "product_id": options[product]["id"],
+                        "quantity": requested,
+                        "unit": unit,
+                    }
+                ],
             },
         )
         if result:
@@ -2559,6 +2621,7 @@ def sales_page():
                 st.session_state["last_order_shortage"] = (
                     availability["available"],
                     availability["requested"],
+                    availability["unit"],
                 )
             st.rerun()
     order_notice_id = st.session_state.pop("last_order_notice", None)
@@ -2567,8 +2630,9 @@ def sales_page():
         shortage = st.session_state.pop("last_order_shortage", None)
         if shortage:
             st.warning(
-                    f"Disponibles: {shortage[0]} · solicitados: {shortage[1]}"
-                )
+                f"Disponibles: {shortage[0]} {shortage[2].lower()} · "
+                f"solicitados: {shortage[1]} {shortage[2].lower()}"
+            )
     orders = api("GET", "/orders")
     if orders is not None:
         visible_orders = filter_search_results(
@@ -3213,7 +3277,9 @@ def settings_page(user: dict):
             phone = st.text_input("Teléfono", value=config.get("phone") or "")
             email = st.text_input("Correo del negocio", value=config.get("email") or "")
             address = st.text_area("Dirección", value=config.get("address") or "")
-            submitted = st.form_submit_button("Guardar perfil", type="primary")
+            submitted = st.form_submit_button(
+                "Guardar perfil", type="primary", width="stretch"
+            )
         if submitted:
             new_settings = {
                 **config,
@@ -3259,7 +3325,9 @@ def settings_page(user: dict):
                 step=1,
                 value=config["low_stock_threshold"],
             )
-            submitted = st.form_submit_button("Guardar inventario", type="primary")
+            submitted = st.form_submit_button(
+                "Guardar inventario", type="primary", width="stretch"
+            )
         if submitted:
             new_settings = {**config, "low_stock_threshold": threshold}
             request_confirmation(
@@ -3307,7 +3375,9 @@ def settings_page(user: dict):
                 recipient_label,
                 value=config.get("notification_email") or "",
             )
-            submitted = st.form_submit_button("Guardar notificaciones", type="primary")
+            submitted = st.form_submit_button(
+                "Guardar notificaciones", type="primary", width="stretch"
+            )
         if submitted:
             new_settings = {
                 **config,
@@ -3611,7 +3681,9 @@ def profile_dialog() -> None:
                 value=profile["full_name"],
                 max_chars=160,
             )
-            if st.form_submit_button("Guardar nombre", type="primary"):
+            if st.form_submit_button(
+                "Guardar nombre", type="primary", width="stretch"
+            ):
                 updated_profile = api(
                     "PATCH",
                     "/auth/me",
