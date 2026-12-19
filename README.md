@@ -81,11 +81,13 @@ normalizan a WebP y las nuevas cargas se guardan en PostgreSQL. Las referencias 
 anteriores en `PROFILE_IMAGE_DIR` (por defecto `data/profile-images`) siguen siendo compatibles
 mientras esos archivos existan.
 
-Las compras pueden registrarse sin proveedor y contener varios productos. Un administrador puede
-crear productos nuevos desde la compra; estos aparecen en el catálogo sin existencias hasta
-confirmar la recepción. Al retirar un producto con existencias, el sistema registra una salida
-por el saldo restante, lo desactiva y conserva el producto y sus movimientos para mantener las
-ventas y compras históricas.
+Las compras pueden registrarse sin proveedor y contener varios productos. Desde **Agregar
+productos** en Compras, un administrador puede registrar varios productos nuevos en una misma
+compra y crear categorías al vuelo; los productos por peso mantienen el stock en kg y permiten
+comprar y vender en kg o lb. El IVA del 19% es opcional por producto y se suma en la venta. Los
+productos aparecen en el catálogo sin existencias hasta confirmar la recepción. Al retirar un
+producto con existencias, el sistema registra una salida por el saldo restante, lo desactiva y
+conserva el producto y sus movimientos para mantener las ventas y compras históricas.
 
 ## Despliegue en Streamlit Cloud, Render y Supabase
 

@@ -538,6 +538,123 @@ def test_purchase_can_create_multiple_new_products_and_add_stock_on_receipt(clie
     assert products["NEW-002"]["unit_cost"] == "20.00"
 
 
+def test_weight_product_purchase_in_pounds_and_sale_with_vat(client):
+    purchase = client.post(
+        "/purchases",
+        json={
+            "supplier_id": client.test_ids["supplier"],
+            "invoice_number": "WEIGHT-001",
+            "items": [
+                {
+                    "new_product": {
+                        "code": "WEIGHT-001",
+                        "name": "Arroz",
+                        "category_name": "Granos",
+                        "unit_type": "PESO",
+                        "sale_price": 10000,
+                        "sale_price_per_kg": 10000,
+                        "sale_price_per_lb": 4500,
+                        "vat_rate": 19,
+                    },
+                    "quantity": 10,
+                    "unit": "LB",
+                    "unit_cost": 3000,
+                }
+            ],
+        },
+    )
+    assert purchase.status_code == 201
+    assert purchase.json()["total"] == "30000.00"
+    purchase_detail = client.get(f"/purchases/{purchase.json()['id']}").json()
+    item = purchase_detail["items"][0]
+    assert item["unit"] == "LB"
+    assert item["quantity"] == 10
+
+    receipt = client.post(
+        f"/purchases/{purchase.json()['id']}/receive",
+        json={"items": [{"item_id": item["id"], "quantity": 10}]},
+        headers={"Idempotency-Key": "weight-receipt"},
+    )
+    assert receipt.status_code == 200
+    product = next(
+        product
+        for product in client.get("/products").json()
+        if product["code"] == "WEIGHT-001"
+    )
+    assert product["unit_type"] == "PESO"
+    assert product["category"] == "Granos"
+    assert Decimal(str(product["quantity"])) == Decimal("4.535924")
+    weight_product_id = product["id"]
+
+    sale = client.post(
+        "/sales",
+        json={"items": [{"product_id": product["id"], "quantity": 1, "unit": "LB"}]},
+        headers={"Idempotency-Key": "weight-sale"},
+    )
+    assert sale.status_code == 201
+    assert sale.json()["subtotal"] == "4500.00"
+    assert sale.json()["tax_total"] == "855.00"
+    assert sale.json()["total"] == "5355.00"
+    sale_detail = client.get(f"/sales/{sale.json()['id']}").json()
+    assert sale_detail["items"][0]["unit"] == "LB"
+    assert sale_detail["items"][0]["tax_rate"] == "19.00"
+    assert sale_detail["items"][0]["tax_amount"] == "855.00"
+
+    remaining = next(
+        product
+        for product in client.get("/products").json()
+        if product["id"] == weight_product_id
+    )
+    assert Decimal(str(remaining["quantity"])) == Decimal("4.082332")
+    cancelled = client.post(f"/sales/{sale.json()['id']}/cancel")
+    assert cancelled.status_code == 200
+    restored = next(
+        product
+        for product in client.get("/products").json()
+        if product["id"] == weight_product_id
+    )
+    assert Decimal(str(restored["quantity"])) == Decimal("4.535924")
+
+
+def test_weight_sale_in_kilos_and_unit_products_reject_fractional_quantities(client):
+    created = client.post(
+        "/products",
+        json={
+            "code": "WEIGHT-002",
+            "name": "Frijol",
+            "quantity": 2,
+            "unit_type": "PESO",
+            "sale_price": 8000,
+            "sale_price_per_kg": 8000,
+            "sale_price_per_lb": 3600,
+        },
+    )
+    assert created.status_code == 201
+    sale = client.post(
+        "/sales",
+        json={"items": [{"product_id": created.json()["id"], "quantity": 0.5, "unit": "KG"}]},
+        headers={"Idempotency-Key": "weight-kg-sale"},
+    )
+    assert sale.status_code == 201
+    assert sale.json()["subtotal"] == "4000.00"
+    weighted_product = next(
+        product
+        for product in client.get("/products").json()
+        if product["id"] == created.json()["id"]
+    )
+    assert weighted_product["quantity"] == 1.5
+    fractional_unit_sale = client.post(
+        "/sales",
+        json={
+            "items": [
+                {"product_id": client.test_ids["product"], "quantity": 1.5, "unit": "UNIDAD"}
+            ]
+        },
+        headers={"Idempotency-Key": "fractional-unit-sale"},
+    )
+    assert fractional_unit_sale.status_code == 422
+
+
 def test_employee_cannot_create_products_from_a_purchase(client):
     response = client.post(
         "/purchases",

@@ -117,10 +117,14 @@ class Product(Base):
     description: Mapped[str | None] = mapped_column(Text)
     category_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id"))
     supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id"))
-    quantity: Mapped[int] = mapped_column(Integer, default=0)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 6), default=0)
     minimum_stock: Mapped[int] = mapped_column(Integer, default=0)
     unit_cost: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
     sale_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    unit_type: Mapped[str] = mapped_column(String(10), default="UNIDAD")
+    sale_price_per_kg: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    sale_price_per_lb: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    vat_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=0)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     image_filename: Mapped[str | None] = mapped_column(String(80), nullable=True)
     image_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
@@ -134,7 +138,7 @@ class InventoryMovement(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
     movement_type: Mapped[str] = mapped_column(String(20))
-    quantity: Mapped[int] = mapped_column(Integer)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 6))
     reason: Mapped[str] = mapped_column(String(255))
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -167,9 +171,12 @@ class SaleItem(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     sale_id: Mapped[int] = mapped_column(ForeignKey("sales.id", ondelete="CASCADE"))
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
-    quantity: Mapped[int] = mapped_column(Integer)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    unit: Mapped[str] = mapped_column(String(10), default="UNIDAD")
     unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     unit_cost: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    tax_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=0)
+    tax_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
     product: Mapped[Product] = relationship()
 
 
@@ -193,9 +200,10 @@ class PurchaseItem(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     purchase_id: Mapped[int] = mapped_column(ForeignKey("purchases.id", ondelete="CASCADE"))
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
-    quantity: Mapped[int] = mapped_column(Integer)
-    received_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    received_quantity: Mapped[Decimal] = mapped_column(Numeric(14, 6), default=0)
     unit_cost: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    unit: Mapped[str] = mapped_column(String(10), default="UNIDAD")
     product: Mapped[Product] = relationship()
 
 
@@ -228,8 +236,9 @@ class SalesOrderItem(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"))
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
-    quantity: Mapped[int] = mapped_column(Integer)
-    fulfilled_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    unit: Mapped[str] = mapped_column(String(10), default="UNIDAD")
+    fulfilled_quantity: Mapped[Decimal] = mapped_column(Numeric(14, 6), default=0)
 
 
 class Expense(Base):

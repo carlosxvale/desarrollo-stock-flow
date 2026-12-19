@@ -90,17 +90,29 @@ class ProductIn(BaseModel):
     description: str | None = None
     category_id: int | None = None
     supplier_id: int | None = None
-    quantity: int = Field(default=0, ge=0)
+    quantity: Decimal = Field(default=Decimal("0"), ge=0, decimal_places=6, max_digits=14)
     minimum_stock: int = Field(default=0, ge=0)
     unit_cost: Decimal = Field(default=Decimal("0"), ge=0)
     sale_price: Decimal = Field(default=Decimal("0"), ge=0)
+    unit_type: str = Field(default="UNIDAD", pattern="^(UNIDAD|PESO)$")
+    sale_price_per_kg: Decimal = Field(default=Decimal("0"), ge=0)
+    sale_price_per_lb: Decimal = Field(default=Decimal("0"), ge=0)
+    vat_rate: Decimal = Field(default=Decimal("0"), ge=0, le=19)
     active: bool = True
+
+    @model_validator(mode="after")
+    def validate_quantity_and_tax(self):
+        if self.unit_type == "UNIDAD" and self.quantity != self.quantity.to_integral_value():
+            raise ValueError("La existencia de productos por unidad debe ser un número entero")
+        if self.vat_rate not in (Decimal("0"), Decimal("19")):
+            raise ValueError("El IVA debe ser 0% o 19%")
+        return self
 
 
 class MovementIn(BaseModel):
     product_id: int
     movement_type: str = Field(pattern="^(ENTRADA|SALIDA|AJUSTE)$")
-    quantity: int = Field(ge=0)
+    quantity: Decimal = Field(ge=0, decimal_places=6, max_digits=14)
     reason: str = Field(min_length=3, max_length=255)
 
     @model_validator(mode="after")
@@ -112,7 +124,8 @@ class MovementIn(BaseModel):
 
 class SaleLineIn(BaseModel):
     product_id: int
-    quantity: int = Field(gt=0)
+    quantity: Decimal = Field(gt=0, decimal_places=6, max_digits=14)
+    unit: str = Field(default="UNIDAD", pattern="^(UNIDAD|KG|LB)$")
 
 
 class SaleIn(BaseModel):
@@ -127,7 +140,12 @@ class PurchaseNewProductIn(BaseModel):
     code: str = Field(min_length=1, max_length=60)
     name: str = Field(min_length=1, max_length=160)
     category_id: int | None = None
+    category_name: str | None = Field(default=None, max_length=100)
+    unit_type: str = Field(default="UNIDAD", pattern="^(UNIDAD|PESO)$")
     sale_price: Decimal = Field(ge=0)
+    sale_price_per_kg: Decimal = Field(default=Decimal("0"), ge=0)
+    sale_price_per_lb: Decimal = Field(default=Decimal("0"), ge=0)
+    vat_rate: Decimal = Field(default=Decimal("0"), ge=0, le=19)
 
     @field_validator("code", "name")
     @classmethod
@@ -137,11 +155,25 @@ class PurchaseNewProductIn(BaseModel):
             raise ValueError("El código y el nombre son obligatorios")
         return value
 
+    @field_validator("category_name")
+    @classmethod
+    def strip_category_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+    @model_validator(mode="after")
+    def validate_tax(self):
+        if self.vat_rate not in (Decimal("0"), Decimal("19")):
+            raise ValueError("El IVA debe ser 0% o 19%")
+        return self
+
 
 class PurchaseLineIn(BaseModel):
     product_id: int | None = None
     new_product: PurchaseNewProductIn | None = None
-    quantity: int = Field(gt=0)
+    quantity: Decimal = Field(gt=0, decimal_places=6, max_digits=14)
+    unit: str = Field(default="UNIDAD", pattern="^(UNIDAD|KG|LB)$")
     unit_cost: Decimal = Field(ge=0)
 
     @model_validator(mode="after")
@@ -160,7 +192,7 @@ class PurchaseIn(BaseModel):
 
 class ReceiptLineIn(BaseModel):
     item_id: int
-    quantity: int = Field(gt=0)
+    quantity: Decimal = Field(gt=0, decimal_places=6, max_digits=14)
 
 
 class ReceiptIn(BaseModel):

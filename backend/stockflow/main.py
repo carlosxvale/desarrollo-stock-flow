@@ -76,6 +76,57 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MAX_PRODUCT_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_PRODUCT_IMAGE_PIXELS = 25_000_000
 PRODUCT_IMAGE_SIZE = (1600, 1600)
+POUNDS_TO_KILOGRAMS = Decimal("0.45359237")
+STOCK_QUANTUM = Decimal("0.000001")
+MONEY_QUANTUM = Decimal("0.01")
+
+
+def stock_quantity(unit_type: str, quantity: Decimal, unit: str) -> Decimal:
+    if unit_type == "PESO":
+        if unit not in {"KG", "LB"}:
+            raise HTTPException(status_code=422, detail="Selecciona kg o lb para este producto")
+        kilograms = quantity if unit == "KG" else quantity * POUNDS_TO_KILOGRAMS
+        stock_amount = kilograms.quantize(STOCK_QUANTUM)
+        if stock_amount == 0:
+            raise HTTPException(
+                status_code=422, detail="La cantidad debe ser suficiente para medir 0.000001 kg"
+            )
+        return stock_amount
+    if unit != "UNIDAD":
+        raise HTTPException(status_code=422, detail="Este producto se maneja por unidades")
+    if quantity != quantity.to_integral_value():
+        raise HTTPException(
+            status_code=422, detail="La cantidad de productos por unidad debe ser entera"
+        )
+    return quantity
+
+
+def unit_cost_in_stock_unit(unit_type: str, unit_cost: Decimal, unit: str) -> Decimal:
+    if unit_type == "PESO" and unit == "LB":
+        return (unit_cost / POUNDS_TO_KILOGRAMS).quantize(MONEY_QUANTUM)
+    return unit_cost
+
+
+def sale_price_for_unit(product: Product, unit: str) -> Decimal:
+    if product.unit_type == "PESO":
+        if unit == "KG":
+            return product.sale_price_per_kg
+        if unit == "LB":
+            return product.sale_price_per_lb
+        raise HTTPException(status_code=422, detail="Selecciona kg o lb para este producto")
+    if unit != "UNIDAD":
+        raise HTTPException(status_code=422, detail="Este producto se maneja por unidades")
+    return product.sale_price
+
+
+def unit_cost_for_sale(product: Product, unit: str) -> Decimal:
+    if product.unit_type == "PESO" and unit == "LB":
+        return (product.unit_cost * POUNDS_TO_KILOGRAMS).quantize(MONEY_QUANTUM)
+    return product.unit_cost
+
+
+def quantity_for_api(quantity: Decimal, unit: str) -> int | float:
+    return int(quantity) if unit == "UNIDAD" else float(quantity)
 
 
 def audit(db: Session, user: User, action: str, entity: str, entity_id: int | None = None) -> None:
@@ -743,10 +794,16 @@ def list_products(
             "category": p.category.name if p.category else None,
             "supplier_id": p.supplier_id,
             "supplier": p.supplier.name if p.supplier else None,
-            "quantity": p.quantity,
+            "quantity": quantity_for_api(
+                p.quantity, "KG" if p.unit_type == "PESO" else "UNIDAD"
+            ),
             "minimum_stock": p.minimum_stock,
             "unit_cost": p.unit_cost,
             "sale_price": p.sale_price,
+            "unit_type": p.unit_type,
+            "sale_price_per_kg": p.sale_price_per_kg,
+            "sale_price_per_lb": p.sale_price_per_lb,
+            "vat_rate": p.vat_rate,
             "active": p.active,
             "image_available": image_available,
             "stock_status": "AGOTADO"
@@ -908,6 +965,11 @@ def update_product(
         raise HTTPException(status_code=404, detail="Categoría no encontrada")
     if payload.supplier_id is not None and db.get(Supplier, payload.supplier_id) is None:
         raise HTTPException(status_code=404, detail="Proveedor no encontrado")
+    if payload.unit_type != product.unit_type:
+        raise HTTPException(
+            status_code=409,
+            detail="No se puede cambiar la unidad de medida de un producto existente",
+        )
     if not payload.active and product.active and product.quantity > 0:
         raise HTTPException(
             status_code=409,
@@ -970,14 +1032,18 @@ def create_movement(
     product = db.scalar(select(Product).where(Product.id == payload.product_id).with_for_update())
     if product is None or not product.active:
         raise HTTPException(status_code=404, detail="Producto no encontrado o inactivo")
+    movement_unit = "KG" if product.unit_type == "PESO" else "UNIDAD"
+    requested_quantity = stock_quantity(product.unit_type, payload.quantity, movement_unit)
     if payload.movement_type == "AJUSTE":
-        difference = payload.quantity - product.quantity
+        difference = requested_quantity - product.quantity
         if difference == 0:
             raise HTTPException(status_code=400, detail="La existencia ya coincide con el ajuste")
         movement_quantity = difference
     else:
         movement_quantity = (
-            payload.quantity if payload.movement_type == "ENTRADA" else -payload.quantity
+            requested_quantity
+            if payload.movement_type == "ENTRADA"
+            else -requested_quantity
         )
     if product.quantity + movement_quantity < 0:
         raise HTTPException(status_code=409, detail="Existencias insuficientes")
@@ -1019,7 +1085,10 @@ def list_movements(
             "product": m.product.name,
             "product_id": m.product_id,
             "type": m.movement_type,
-            "quantity": m.quantity,
+            "quantity": quantity_for_api(
+                m.quantity, "KG" if m.product.unit_type == "PESO" else "UNIDAD"
+            ),
+            "unit": "KG" if m.product.unit_type == "PESO" else "UNIDAD",
             "reason": m.reason,
             "user": m.user.full_name if m.user else "Sistema",
             "created_at": m.created_at,
@@ -1043,9 +1112,17 @@ def create_sale(
     if existing:
         return sale_response(existing)
 
-    quantities: dict[int, int] = defaultdict(int)
+    if len({item.product_id for item in payload.items}) != len(payload.items):
+        raise HTTPException(status_code=422, detail="No repita productos en la misma venta")
+
+    quantities: dict[int, Decimal] = defaultdict(lambda: Decimal("0"))
     for line in payload.items:
-        quantities[line.product_id] += line.quantity
+        product = db.get(Product, line.product_id)
+        if product is None or not product.active:
+            raise HTTPException(
+                status_code=404, detail="Uno o más productos no existen o están inactivos"
+            )
+        quantities[line.product_id] += stock_quantity(product.unit_type, line.quantity, line.unit)
     products = list(
         db.scalars(
             select(Product)
@@ -1066,10 +1143,20 @@ def create_sale(
                 status_code=409,
                 detail=f"Existencias insuficientes para {by_id[product_id].name}",
             )
+    line_prices = [
+        sale_price_for_unit(by_id[item.product_id], item.unit) for item in payload.items
+    ]
     subtotal = sum(
-        (by_id[item.product_id].sale_price * item.quantity for item in payload.items),
+        (price * item.quantity for item, price in zip(payload.items, line_prices, strict=True)),
         Decimal("0"),
     )
+    tax_amounts = [
+        (price * item.quantity * by_id[item.product_id].vat_rate / Decimal("100")).quantize(
+            MONEY_QUANTUM
+        )
+        for item, price in zip(payload.items, line_prices, strict=True)
+    ]
+    tax_total = sum(tax_amounts, Decimal("0"))
     if payload.discount > subtotal:
         raise HTTPException(status_code=422, detail="El descuento supera el subtotal")
 
@@ -1079,7 +1166,7 @@ def create_sale(
         payment_method=payload.payment_method,
         subtotal=subtotal,
         discount=payload.discount,
-        total=subtotal - payload.discount,
+        total=subtotal + tax_total - payload.discount,
         notes=payload.notes,
         idempotency_key=idempotency_key,
     )
@@ -1095,20 +1182,26 @@ def create_sale(
     for product_id, quantity in quantities.items():
         product = by_id[product_id]
         product.quantity -= quantity
-        db.add(
+    for line, unit_price, tax_amount in zip(
+        payload.items, line_prices, tax_amounts, strict=True
+    ):
+        product = by_id[line.product_id]
+        sale.items.append(
             SaleItem(
-                sale_id=sale.id,
                 product_id=product.id,
-                quantity=quantity,
-                unit_price=product.sale_price,
-                unit_cost=product.unit_cost,
+                quantity=line.quantity,
+                unit=line.unit,
+                unit_price=unit_price,
+                unit_cost=unit_cost_for_sale(product, line.unit),
+                tax_rate=product.vat_rate,
+                tax_amount=tax_amount,
             )
         )
         db.add(
             InventoryMovement(
                 product_id=product.id,
                 movement_type="SALIDA",
-                quantity=-quantity,
+                quantity=-stock_quantity(product.unit_type, line.quantity, line.unit),
                 reason=f"Venta #{sale.id}",
                 user_id=user.id,
             )
@@ -1133,6 +1226,7 @@ def sale_response(sale: Sale) -> dict:
         "id": sale.id,
         "status": sale.status,
         "subtotal": sale.subtotal,
+        "tax_total": sale.total - sale.subtotal + sale.discount,
         "discount": sale.discount,
         "total": sale.total,
         "payment_method": sale.payment_method,
@@ -1162,9 +1256,12 @@ def sale_invoice_response(sale: Sale) -> dict:
             {
                 "product": item.product.name,
                 "code": item.product.code,
-                "quantity": item.quantity,
+                "quantity": quantity_for_api(item.quantity, item.unit),
+                "unit": item.unit,
                 "unit_price": item.unit_price,
                 "subtotal": item.unit_price * item.quantity,
+                "tax_rate": item.tax_rate,
+                "tax_amount": item.tax_amount,
             }
             for item in sale.items
         ],
@@ -1229,6 +1326,19 @@ def create_purchase(
             and db.get(Category, line.new_product.category_id) is None
         ):
             raise HTTPException(status_code=404, detail="Categoría no encontrada")
+        if line.new_product.unit_type == "PESO" and line.unit not in {"KG", "LB"}:
+            raise HTTPException(status_code=422, detail="Selecciona kg o lb para este producto")
+        if line.new_product.unit_type == "UNIDAD" and line.unit != "UNIDAD":
+            raise HTTPException(status_code=422, detail="Este producto se maneja por unidades")
+        stock_quantity(line.new_product.unit_type, line.quantity, line.unit)
+        if line.new_product.category_name:
+            line.new_product.category_name = line.new_product.category_name.strip()
+            if not line.new_product.category_name:
+                raise HTTPException(status_code=422, detail="La categoría no puede estar vacía")
+
+    for line in existing_product_lines:
+        product = products[line.product_id]
+        stock_quantity(product.unit_type, line.quantity, line.unit)
 
     total = sum((line.unit_cost * line.quantity for line in payload.items), Decimal("0"))
     purchase = Purchase(
@@ -1239,19 +1349,46 @@ def create_purchase(
         total=total,
     )
     resolved_products = []
+    categories_by_name: dict[str, Category] = {}
     try:
         for line in payload.items:
             if line.new_product is None:
                 resolved_products.append(products[line.product_id])
                 continue
+            category_id = line.new_product.category_id
+            category_name = line.new_product.category_name
+            if category_id is None and category_name:
+                category_key = category_name.casefold()
+                category = categories_by_name.get(category_key)
+                if category is None:
+                    category = db.scalar(
+                        select(Category).where(func.lower(Category.name) == category_key)
+                    )
+                if category is None:
+                    category = Category(name=category_name)
+                    db.add(category)
+                    db.flush()
+                categories_by_name[category_key] = category
+                category_id = category.id
+            sale_price_per_kg = line.new_product.sale_price_per_kg
+            if line.new_product.unit_type == "PESO":
+                sale_price = line.new_product.sale_price_per_kg
+            else:
+                sale_price = line.new_product.sale_price
             product = Product(
                 code=line.new_product.code,
                 name=line.new_product.name,
-                category_id=line.new_product.category_id,
+                category_id=category_id,
                 supplier_id=payload.supplier_id,
                 quantity=0,
-                unit_cost=line.unit_cost,
-                sale_price=line.new_product.sale_price,
+                unit_cost=unit_cost_in_stock_unit(
+                    line.new_product.unit_type, line.unit_cost, line.unit
+                ),
+                sale_price=sale_price,
+                unit_type=line.new_product.unit_type,
+                sale_price_per_kg=sale_price_per_kg,
+                sale_price_per_lb=line.new_product.sale_price_per_lb,
+                vat_rate=line.new_product.vat_rate,
             )
             db.add(product)
             db.flush()
@@ -1263,6 +1400,7 @@ def create_purchase(
                 product=product,
                 quantity=line.quantity,
                 unit_cost=line.unit_cost,
+                unit=line.unit,
             )
             for line, product in zip(payload.items, resolved_products, strict=True)
         ]
@@ -1336,7 +1474,7 @@ def receive_purchase(
         )
     )
     items = {item.id: item for item in purchase_items}
-    quantities: dict[int, int] = defaultdict(int)
+    quantities: dict[int, Decimal] = defaultdict(lambda: Decimal("0"))
     for receipt in payload.items:
         quantities[receipt.item_id] += receipt.quantity
     for item_id, quantity in quantities.items():
@@ -1366,13 +1504,16 @@ def receive_purchase(
                 ),
             )
         item.received_quantity += quantity
-        product.quantity += quantity
-        product.unit_cost = item.unit_cost
+        base_quantity = stock_quantity(product.unit_type, quantity, item.unit)
+        product.quantity += base_quantity
+        product.unit_cost = unit_cost_in_stock_unit(
+            product.unit_type, item.unit_cost, item.unit
+        )
         db.add(
             InventoryMovement(
                 product_id=product.id,
                 movement_type="ENTRADA",
-                quantity=quantity,
+                quantity=base_quantity,
                 reason=f"Recepción de compra #{purchase.id}",
                 user_id=user.id,
             )
@@ -1417,10 +1558,13 @@ def get_purchase(
             {
                 "id": item.id,
                 "product": item.product.name,
-                "quantity": item.quantity,
-                "received_quantity": item.received_quantity,
-                "pending_quantity": item.quantity - item.received_quantity,
+                "quantity": quantity_for_api(item.quantity, item.unit),
+                "received_quantity": quantity_for_api(item.received_quantity, item.unit),
+                "pending_quantity": quantity_for_api(
+                    item.quantity - item.received_quantity, item.unit
+                ),
                 "unit_cost": item.unit_cost,
+                "unit": item.unit,
             }
             for item in purchase.items
         ],
@@ -1436,19 +1580,27 @@ def create_order(
     if payload.customer_id is not None and db.get(Customer, payload.customer_id) is None:
         raise HTTPException(status_code=404, detail="Cliente no encontrado")
 
-    quantities: dict[int, int] = defaultdict(int)
-    for line in payload.items:
-        quantities[line.product_id] += line.quantity
+    product_ids = {line.product_id for line in payload.items}
     products = list(
-        db.scalars(select(Product).where(Product.id.in_(quantities), Product.active.is_(True)))
+        db.scalars(select(Product).where(Product.id.in_(product_ids), Product.active.is_(True)))
     )
-    if len(products) != len(quantities):
+    if len(products) != len(product_ids):
         raise HTTPException(
             status_code=404, detail="Uno o más productos no existen o están inactivos"
         )
+    by_id = {product.id: product for product in products}
+    quantities: dict[int, Decimal] = defaultdict(lambda: Decimal("0"))
+    for line in payload.items:
+        quantities[line.product_id] += stock_quantity(
+            by_id[line.product_id].unit_type, line.quantity, line.unit
+        )
     order = SalesOrder(customer_id=payload.customer_id, user_id=user.id, notes=payload.notes)
     order.items = [
-        SalesOrderItem(product_id=product_id, quantity=quantity)
+        SalesOrderItem(
+            product_id=product_id,
+            quantity=quantity,
+            unit="KG" if by_id[product_id].unit_type == "PESO" else "UNIDAD",
+        )
         for product_id, quantity in quantities.items()
     ]
     db.add(order)
@@ -1462,8 +1614,12 @@ def create_order(
             {
                 "product_id": product.id,
                 "product": product.name,
-                "requested": quantities[product.id],
-                "available": product.quantity,
+                "requested": quantity_for_api(
+                    quantities[product.id], "KG" if product.unit_type == "PESO" else "UNIDAD"
+                ),
+                "available": quantity_for_api(
+                    product.quantity, "KG" if product.unit_type == "PESO" else "UNIDAD"
+                ),
                 "sufficient": product.quantity >= quantities[product.id],
             }
             for product in products
@@ -1521,12 +1677,13 @@ def cancel_sale(
         product = db.scalar(select(Product).where(Product.id == item.product_id).with_for_update())
         if product is None:
             raise HTTPException(status_code=404, detail="Producto no encontrado")
-        product.quantity += item.quantity
+        quantity = stock_quantity(product.unit_type, item.quantity, item.unit)
+        product.quantity += quantity
         db.add(
             InventoryMovement(
                 product_id=product.id,
                 movement_type="ENTRADA",
-                quantity=item.quantity,
+                quantity=quantity,
                 reason=f"Reversión de venta #{sale.id}",
                 user_id=user.id,
             )
@@ -1592,7 +1749,7 @@ def dashboard(_: User = Depends(get_current_user), db: Session = Depends(get_db)
         )
     )
     revenue_week = db.scalar(
-        select(func.coalesce(func.sum(Sale.total), 0)).where(
+        select(func.coalesce(func.sum(Sale.subtotal - Sale.discount), 0)).where(
             Sale.status == "CONFIRMADA", Sale.created_at >= now - timedelta(days=7)
         )
     )
@@ -1621,7 +1778,9 @@ def dashboard(_: User = Depends(get_current_user), db: Session = Depends(get_db)
             {
                 "product": m.product.name,
                 "type": m.movement_type,
-                "quantity": m.quantity,
+                "quantity": quantity_for_api(
+                    m.quantity, "KG" if m.product.unit_type == "PESO" else "UNIDAD"
+                ),
                 "created_at": m.created_at,
             }
             for m in db.scalars(
@@ -1671,6 +1830,13 @@ def report_summary(
             Expense.created_at >= start, Expense.created_at <= end
         )
     )
+    net_sales = db.scalar(
+        select(func.coalesce(func.sum(Sale.subtotal - Sale.discount), 0)).where(
+            Sale.status == "CONFIRMADA",
+            Sale.created_at >= start,
+            Sale.created_at <= end,
+        )
+    )
     report_sales = db.scalars(
         select(Sale)
         .where(
@@ -1686,6 +1852,8 @@ def report_summary(
         "gross_revenue": sales,
         "product_cost": costs,
         "expenses": expenses,
-        "estimated_profit": Decimal(sales or 0) - Decimal(costs or 0) - Decimal(expenses or 0),
+        "estimated_profit": (
+            Decimal(net_sales or 0) - Decimal(costs or 0) - Decimal(expenses or 0)
+        ),
         "sales": [sale_response(sale) for sale in report_sales],
     }

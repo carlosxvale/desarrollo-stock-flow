@@ -1025,6 +1025,22 @@ def money(value) -> str:
     return f"COP $ {colombian_format}"
 
 
+POUNDS_TO_KILOGRAMS = Decimal("0.45359237")
+
+
+def stock_quantity(quantity, unit: str) -> Decimal:
+    value = Decimal(str(quantity))
+    return value * POUNDS_TO_KILOGRAMS if unit == "LB" else value
+
+
+def product_stock_label(product: dict) -> str:
+    quantity = Decimal(str(product["quantity"]))
+    if product.get("unit_type") != "PESO":
+        return f"{quantity:g} unidades"
+    pounds = quantity / POUNDS_TO_KILOGRAMS
+    return f"{quantity:g} kg · {pounds:.3f} lb"
+
+
 def current_search() -> str:
     return str(st.session_state.get("page_search", "")).strip()
 
@@ -1066,7 +1082,7 @@ def dashboard():
                             "Código": item["code"],
                             "Producto": item["name"],
                             "Categoría": item.get("category") or "Sin categoría",
-                            "Existencias": item["quantity"],
+                            "Existencias": product_stock_label(item),
                             "Estado": item["stock_status"],
                         }
                         for item in products
@@ -1140,9 +1156,14 @@ def products_page():
                 with st.container(border=True):
                     columns = st.columns([3, 1.5, 0.45, 0.45] if is_admin else [3, 1])
                     columns[0].markdown(f"**{product['name']}**")
+                    displayed_price = (
+                        product["sale_price_per_kg"]
+                        if product.get("unit_type") == "PESO"
+                        else product["sale_price"]
+                    )
                     columns[0].caption(
-                        f"{product['code']} · {product['quantity']} unidades · "
-                        f"{money(product['sale_price'])}"
+                        f"{product['code']} · {product_stock_label(product)} · "
+                        f"{money(displayed_price)}"
                     )
                     columns[0].caption(
                         f"Categoría: {product.get('category') or 'Sin categoría'}"
@@ -1175,7 +1196,7 @@ def products_page():
                                 confirm_label="Retirar producto",
                                 details=[
                                     {"Producto": product["name"]},
-                                    {"Existencias que saldrán": product["quantity"]},
+                                    {"Existencias que saldrán": product_stock_label(product)},
                                 ],
                                 danger=True,
                             )
@@ -1372,12 +1393,36 @@ def render_product_editor(
                 step=1000.0,
                 key=f"edit-product-cost-{edit_product['id']}",
             )
-            price = st.number_input(
-                "Precio de venta",
-                min_value=0.0,
-                value=float(edit_product["sale_price"]),
-                step=1000.0,
-                key=f"edit-product-price-{edit_product['id']}",
+            if edit_product.get("unit_type") == "PESO":
+                price_per_kg = st.number_input(
+                    "Precio de venta por kilo",
+                    min_value=0.0,
+                    value=float(edit_product.get("sale_price_per_kg") or 0),
+                    step=1000.0,
+                    key=f"edit-product-price-kg-{edit_product['id']}",
+                )
+                price_per_lb = st.number_input(
+                    "Precio de venta por libra",
+                    min_value=0.0,
+                    value=float(edit_product.get("sale_price_per_lb") or 0),
+                    step=1000.0,
+                    key=f"edit-product-price-lb-{edit_product['id']}",
+                )
+                price = price_per_kg
+            else:
+                price = st.number_input(
+                    "Precio de venta",
+                    min_value=0.0,
+                    value=float(edit_product["sale_price"]),
+                    step=1000.0,
+                    key=f"edit-product-price-{edit_product['id']}",
+                )
+                price_per_kg = float(edit_product.get("sale_price_per_kg") or 0)
+                price_per_lb = float(edit_product.get("sale_price_per_lb") or 0)
+            vat_applies = st.checkbox(
+                "Aplicar IVA del 19%",
+                value=float(edit_product.get("vat_rate") or 0) == 19,
+                key=f"edit-product-vat-{edit_product['id']}",
             )
             minimum = st.number_input(
                 "Stock mínimo",
@@ -1392,7 +1437,7 @@ def render_product_editor(
                 key=f"edit-product-active-{edit_product['id']}",
             )
             st.caption(
-                f"Existencias actuales: {edit_product['quantity']}. "
+                f"Existencias actuales: {product_stock_label(edit_product)}. "
                 "Para cambiarlas, registra un movimiento de inventario."
             )
         save_edit = st.form_submit_button("Guardar cambios", type="primary")
@@ -1407,6 +1452,10 @@ def render_product_editor(
             "minimum_stock": minimum,
             "unit_cost": cost,
             "sale_price": price,
+            "unit_type": edit_product.get("unit_type", "UNIDAD"),
+            "sale_price_per_kg": price_per_kg,
+            "sale_price_per_lb": price_per_lb,
+            "vat_rate": 19 if vat_applies else 0,
             "active": active,
         }
         if edit_product["active"] and not active:
@@ -1673,9 +1722,14 @@ def inventory_page():
                             )
                         st.markdown(f"**{product['name']}**")
                         st.caption(f"{product['code']} · {product['stock_status']}")
+                        current_stock_price = (
+                            product["sale_price_per_kg"]
+                            if product.get("unit_type") == "PESO"
+                            else product["sale_price"]
+                        )
                         st.markdown(
-                            f"**Stock:** {product['quantity']} · "
-                            f"**Precio:** {money(product['sale_price'])}"
+                            f"**Stock:** {product_stock_label(product)} · "
+                            f"**Precio:** {money(current_stock_price)}"
                         )
                         st.caption(
                             f"Mínimo {product['minimum_stock']} · "
@@ -1727,15 +1781,27 @@ def movements_page(show_title: bool = True):
             required_fields_note()
             labels = {f"{p['code']} · {p['name']}": p["id"] for p in products}
             selected = st.selectbox(required_label("Producto"), list(labels) or ["Sin productos"])
+            selected_product = next(
+                (product for product in products if labels.get(selected) == product["id"]),
+                None,
+            )
             movement_type = st.selectbox(
                 required_label("Tipo"), ["ENTRADA", "SALIDA", "AJUSTE"]
             )
+            weighted = selected_product and selected_product.get("unit_type") == "PESO"
             quantity = st.number_input(
                 required_label(
-                    "Cantidad" if movement_type != "AJUSTE" else "Existencia final"
+                    "Cantidad (kg)"
+                    if weighted and movement_type != "AJUSTE"
+                    else "Existencia final (kg)"
+                    if weighted
+                    else "Cantidad"
+                    if movement_type != "AJUSTE"
+                    else "Existencia final"
                 ),
-                min_value=0 if movement_type == "AJUSTE" else 1,
-                step=1,
+                min_value=0.0 if movement_type == "AJUSTE" else 0.001 if weighted else 1,
+                step=0.1 if weighted else 1,
+                format="%.3f" if weighted else "%d",
             )
             reason = st.text_input(required_label("Motivo"))
             submitted = st.form_submit_button("Registrar movimiento", type="primary")
@@ -1743,7 +1809,7 @@ def movements_page(show_title: bool = True):
             if len(reason.strip()) < 3:
                 st.error("Describe el motivo con al menos 3 caracteres.")
                 return
-            product = next(product for product in products if product["id"] == labels[selected])
+            product = selected_product
             current_quantity = product["quantity"]
             new_quantity = {
                 "ENTRADA": current_quantity + quantity,
@@ -1768,7 +1834,7 @@ def movements_page(show_title: bool = True):
                 details=[
                     {
                         "Producto": product["name"],
-                        "Existencia actual": current_quantity,
+                        "Existencia actual": product_stock_label(product),
                         "Existencia después": new_quantity,
                         "Motivo": reason,
                     }
@@ -1806,25 +1872,44 @@ def product_line_editor(
     labels = list(product_options)
     lines = []
     for index in range(st.session_state[count_key]):
-        columns = st.columns([3, 1] + ([1.5] if include_cost else []))
+        weighted = False
+        columns = st.columns([3, 1, 1] if include_cost else [3, 1])
         selected = columns[0].selectbox(
             required_label(f"Producto {index + 1}"),
             labels,
             key=f"{key}-line-product-{index}",
         )
         product = product_options[selected]
-        quantity = columns[1].number_input(
+        weighted = product.get("unit_type") == "PESO"
+        unit = "UNIDAD"
+        quantity_column_index = 1
+        cost_column_index = 2
+        if weighted:
+            columns = st.columns([2.5, 0.8, 1, 1.5] if include_cost else [3, 0.8, 1])
+            unit = columns[1].selectbox(
+                "Unidad",
+                ["KG", "LB"],
+                key=f"{key}-line-unit-{index}",
+            )
+            quantity_column_index = 2
+            cost_column_index = 3
+        quantity = columns[quantity_column_index].number_input(
             required_label("Cantidad"),
-            min_value=1,
-            step=1,
+            min_value=0.001 if weighted else 1,
+            step=0.1 if weighted else 1,
+            format="%.3f" if weighted else "%d",
             key=f"{key}-line-quantity-{index}",
         )
-        line = {"product_id": product["id"], "quantity": quantity}
+        line = {"product_id": product["id"], "quantity": quantity, "unit": unit}
         if include_cost:
-            line["unit_cost"] = columns[2].number_input(
-                required_label("Costo unitario"),
+            default_cost = Decimal(str(product["unit_cost"]))
+            if weighted and unit == "LB":
+                default_cost *= POUNDS_TO_KILOGRAMS
+            cost_unit = "libra" if unit == "LB" else "kilo" if weighted else "unidad"
+            line["unit_cost"] = columns[cost_column_index].number_input(
+                required_label(f"Costo por {cost_unit}"),
                 min_value=0.0,
-                value=float(product["unit_cost"]),
+                value=float(default_cost),
                 step=100.0,
                 key=f"{key}-line-cost-{index}-{product['id']}",
             )
@@ -1890,16 +1975,33 @@ def purchase_line_editor(
                 key=f"purchase-line-product-{index}",
             )
             product = product_options[selected]
-            quantity = columns[1].number_input(
+            weighted = product.get("unit_type") == "PESO"
+            unit = "UNIDAD"
+            if weighted:
+                columns = st.columns([2.5, 0.8, 1, 1.5])
+                unit = columns[1].selectbox(
+                    "Unidad",
+                    ["KG", "LB"],
+                    key=f"purchase-line-unit-{index}",
+                )
+                quantity_column, cost_column = 2, 3
+            else:
+                quantity_column, cost_column = 1, 2
+            quantity = columns[quantity_column].number_input(
                 required_label("Cantidad"),
-                min_value=1,
-                step=1,
+                min_value=0.001 if weighted else 1,
+                step=0.1 if weighted else 1,
+                format="%.3f" if weighted else "%d",
                 key=f"purchase-line-quantity-{index}",
             )
-            unit_cost = columns[2].number_input(
-                required_label("Costo unitario"),
+            default_cost = Decimal(str(product["unit_cost"]))
+            if weighted and unit == "LB":
+                default_cost *= POUNDS_TO_KILOGRAMS
+            cost_unit = "libra" if unit == "LB" else "kilo" if weighted else "unidad"
+            unit_cost = columns[cost_column].number_input(
+                required_label(f"Costo por {cost_unit}"),
                 min_value=0.0,
-                value=float(product["unit_cost"]),
+                value=float(default_cost),
                 step=100.0,
                 key=f"purchase-line-cost-{index}-{product['id']}",
             )
@@ -1907,6 +2009,7 @@ def purchase_line_editor(
                 {
                     "product_id": product["id"],
                     "quantity": quantity,
+                    "unit": unit,
                     "unit_cost": unit_cost,
                 }
             )
@@ -1963,6 +2066,311 @@ def purchase_line_editor(
     return lines
 
 
+@st.dialog(
+    "Agregar productos a la compra",
+    width="large",
+    dismissible=False,
+    icon=":material/add_shopping_cart:",
+)
+def add_purchase_products_dialog(
+    batch_id: str,
+    categories: list[dict],
+    products: list[dict],
+    supplier_id: int | None,
+    invoice_number: str,
+) -> None:
+    count_key = f"purchase-new-count-{batch_id}"
+    st.session_state.setdefault(count_key, 1)
+    st.caption(
+        "Combina productos nuevos y del catálogo en una misma compra. Las existencias se sumarán "
+        "al inventario cuando confirmes la recepción."
+    )
+    add_column, remove_column = st.columns(2)
+    if add_column.button("Agregar otro producto", key=f"purchase-new-add-{batch_id}"):
+        st.session_state[count_key] += 1
+        st.rerun()
+    if st.session_state[count_key] > 1 and remove_column.button(
+        "Quitar último producto", key=f"purchase-new-remove-{batch_id}"
+    ):
+        st.session_state[count_key] -= 1
+        st.rerun()
+
+    category_options = {"Sin categoría": None, "Crear nueva categoría": None}
+    category_options.update({item["name"]: item["id"] for item in categories})
+    product_options = {f"{item['code']} · {item['name']}": item for item in products}
+    lines = []
+    for index in range(st.session_state[count_key]):
+        with st.container(border=True):
+            st.markdown(f"**Producto {index + 1}**")
+            line_type = (
+                st.selectbox(
+                    "Tipo de producto",
+                    ["Producto nuevo", "Producto existente"],
+                    key=f"purchase-new-line-type-{batch_id}-{index}",
+                )
+                if products
+                else "Producto nuevo"
+            )
+            if line_type == "Producto existente":
+                selected = st.selectbox(
+                    required_label("Producto"),
+                    list(product_options),
+                    key=f"purchase-existing-product-{batch_id}-{index}",
+                )
+                product = product_options[selected]
+                weighted = product.get("unit_type") == "PESO"
+                purchase_unit = "UNIDAD"
+                if weighted:
+                    purchase_unit = st.selectbox(
+                        "Unidad de compra",
+                        ["KG", "LB"],
+                        key=f"purchase-existing-unit-{batch_id}-{index}",
+                    )
+                purchase_columns = st.columns(2)
+                quantity = purchase_columns[0].number_input(
+                    required_label("Cantidad a comprar"),
+                    min_value=0.001 if weighted else 1,
+                    step=0.1 if weighted else 1,
+                    format="%.3f" if weighted else "%d",
+                    key=f"purchase-existing-quantity-{batch_id}-{index}",
+                )
+                default_cost = Decimal(str(product["unit_cost"]))
+                if weighted and purchase_unit == "LB":
+                    default_cost *= POUNDS_TO_KILOGRAMS
+                cost_unit = (
+                    "libra"
+                    if purchase_unit == "LB"
+                    else "kilo"
+                    if weighted
+                    else "unidad"
+                )
+                unit_cost = purchase_columns[1].number_input(
+                    required_label(f"Precio de compra por {cost_unit}"),
+                    min_value=0.0,
+                    value=float(default_cost),
+                    step=100.0,
+                    key=f"purchase-existing-cost-{batch_id}-{index}-{product['id']}",
+                )
+                lines.append(
+                    {
+                        "product_id": product["id"],
+                        "quantity": quantity,
+                        "unit": purchase_unit,
+                        "unit_cost": unit_cost,
+                    }
+                )
+                continue
+
+            unit_type = st.selectbox(
+                "Se vende por",
+                ["Unidad", "Peso (kg o lb)"],
+                key=f"purchase-new-type-{batch_id}-{index}",
+            )
+            weighted = unit_type == "Peso (kg o lb)"
+            identity = st.columns([1, 2, 2])
+            code = identity[0].text_input(
+                required_label("Código"),
+                max_chars=60,
+                key=f"purchase-new-code-{batch_id}-{index}",
+            )
+            name = identity[1].text_input(
+                required_label("Nombre"),
+                max_chars=160,
+                key=f"purchase-new-name-{batch_id}-{index}",
+            )
+            category = identity[2].selectbox(
+                "Categoría",
+                list(category_options),
+                key=f"purchase-new-category-{batch_id}-{index}",
+            )
+            category_name = None
+            if category == "Crear nueva categoría":
+                category_name = st.text_input(
+                    required_label("Nombre de la nueva categoría"),
+                    max_chars=100,
+                    key=f"purchase-new-category-name-{batch_id}-{index}",
+                ).strip()
+            if weighted:
+                buying = st.columns(3)
+                quantity_unit = buying[0].number_input(
+                    required_label("Cantidad a comprar"),
+                    min_value=0.001,
+                    step=0.1,
+                    format="%.3f",
+                    key=f"purchase-new-quantity-{batch_id}-{index}",
+                )
+                purchase_unit = buying[1].selectbox(
+                    "Unidad de compra",
+                    ["KG", "LB"],
+                    key=f"purchase-new-purchase-unit-{batch_id}-{index}",
+                )
+                unit_cost = buying[2].number_input(
+                    required_label(
+                        f"Precio de compra por {'libra' if purchase_unit == 'LB' else 'kilo'}"
+                    ),
+                    min_value=0.0,
+                    step=100.0,
+                    key=f"purchase-new-cost-{batch_id}-{index}",
+                )
+                equivalent_kg = Decimal(str(quantity_unit))
+                equivalent_lb = equivalent_kg / POUNDS_TO_KILOGRAMS
+                if purchase_unit == "LB":
+                    equivalent_lb = Decimal(str(quantity_unit))
+                    equivalent_kg *= POUNDS_TO_KILOGRAMS
+                equivalents = st.columns(2)
+                equivalents[0].number_input(
+                    "Kilos",
+                    min_value=0.0,
+                    value=float(equivalent_kg),
+                    format="%.3f",
+                    disabled=True,
+                    key=f"purchase-new-kg-{batch_id}-{index}",
+                )
+                equivalents[1].number_input(
+                    "Libras",
+                    min_value=0.0,
+                    value=float(equivalent_lb),
+                    format="%.3f",
+                    disabled=True,
+                    key=f"purchase-new-lb-{batch_id}-{index}",
+                )
+                selling = st.columns(3)
+                sale_price_per_kg = selling[0].number_input(
+                    required_label("Precio de venta por kilo"),
+                    min_value=0.0,
+                    step=100.0,
+                    key=f"purchase-new-sale-kg-{batch_id}-{index}",
+                )
+                sale_price_per_lb = selling[1].number_input(
+                    required_label("Precio de venta por libra"),
+                    min_value=0.0,
+                    step=100.0,
+                    key=f"purchase-new-sale-lb-{batch_id}-{index}",
+                )
+                vat_applies = selling[2].checkbox(
+                    "Aplicar IVA del 19%",
+                    key=f"purchase-new-vat-{batch_id}-{index}",
+                )
+                lines.append(
+                    {
+                        "new_product": {
+                            "code": code.strip(),
+                            "name": name.strip(),
+                            "category_id": category_options[category],
+                            "category_name": category_name,
+                            "unit_type": "PESO",
+                            "sale_price": sale_price_per_kg,
+                            "sale_price_per_kg": sale_price_per_kg,
+                            "sale_price_per_lb": sale_price_per_lb,
+                            "vat_rate": 19 if vat_applies else 0,
+                        },
+                        "quantity": quantity_unit,
+                        "unit": purchase_unit,
+                        "unit_cost": unit_cost,
+                    }
+                )
+            else:
+                pricing = st.columns(4)
+                quantity = pricing[0].number_input(
+                    required_label("Cantidad a comprar"),
+                    min_value=1,
+                    step=1,
+                    key=f"purchase-new-quantity-{batch_id}-{index}",
+                )
+                unit_cost = pricing[1].number_input(
+                    required_label("Precio de compra por unidad"),
+                    min_value=0.0,
+                    step=100.0,
+                    key=f"purchase-new-cost-{batch_id}-{index}",
+                )
+                sale_price = pricing[2].number_input(
+                    required_label("Precio de venta por unidad"),
+                    min_value=0.0,
+                    step=100.0,
+                    key=f"purchase-new-sale-{batch_id}-{index}",
+                )
+                vat_applies = pricing[3].checkbox(
+                    "Aplicar IVA del 19%",
+                    key=f"purchase-new-vat-{batch_id}-{index}",
+                )
+                lines.append(
+                    {
+                        "new_product": {
+                            "code": code.strip(),
+                            "name": name.strip(),
+                            "category_id": category_options[category],
+                            "category_name": category_name,
+                            "unit_type": "UNIDAD",
+                            "sale_price": sale_price,
+                            "vat_rate": 19 if vat_applies else 0,
+                        },
+                        "quantity": quantity,
+                        "unit": "UNIDAD",
+                        "unit_cost": unit_cost,
+                    }
+                )
+
+    save_column, cancel_column = st.columns(2)
+    if save_column.button(
+        "Guardar productos y registrar compra",
+        type="primary",
+        key=f"purchase-new-save-{batch_id}",
+    ):
+        incomplete = [
+            str(index + 1)
+            for index, line in enumerate(lines)
+            if "new_product" in line
+            and (not line["new_product"]["code"] or not line["new_product"]["name"])
+        ]
+        if incomplete:
+            st.error(
+                "Completa el código y el nombre de los productos "
+                f"(línea(s): {', '.join(incomplete)})."
+            )
+            return
+        empty_categories = [
+            str(index + 1)
+            for index, line in enumerate(lines)
+            if "new_product" in line
+            and line["new_product"].get("category_name") == ""
+        ]
+        if empty_categories:
+            st.error(
+                "Escribe el nombre de la categoría nueva "
+                f"(línea(s): {', '.join(empty_categories)})."
+            )
+            return
+        existing_products_by_id = {product["id"]: product for product in products}
+        codes = [
+            line["new_product"]["code"].casefold()
+            if "new_product" in line
+            else existing_products_by_id[line["product_id"]]["code"].casefold()
+            for line in lines
+        ]
+        if len(set(codes)) != len(codes):
+            st.error("Cada producto debe aparecer una sola vez en la compra.")
+            return
+        result = api(
+            "POST",
+            "/purchases",
+            json={
+                "supplier_id": supplier_id,
+                "invoice_number": invoice_number or None,
+                "items": lines,
+            },
+        )
+        if result:
+            st.session_state["last_purchase_notice"] = {
+                "id": result["id"],
+                "new_product_count": sum("new_product" in line for line in lines),
+            }
+            st.session_state.pop("purchase_product_modal_id", None)
+            st.rerun()
+    if cancel_column.button("Cancelar", key=f"purchase-new-cancel-{batch_id}"):
+        st.session_state.pop("purchase_product_modal_id", None)
+        st.rerun()
+
+
 def reset_product_lines(key: str) -> None:
     st.session_state[f"{key}_line_count"] = 1
     for widget_key in list(st.session_state):
@@ -1998,39 +2406,49 @@ def sales_page():
         insufficient = [
             product_by_id[line["product_id"]]["name"]
             for line in lines
-            if line["quantity"] > product_by_id[line["product_id"]]["quantity"]
+            if stock_quantity(line["quantity"], line["unit"])
+            > Decimal(str(product_by_id[line["product_id"]]["quantity"]))
         ]
         if insufficient:
             st.error(f"Existencias insuficientes para: {', '.join(insufficient)}.")
             return
+        line_amounts = []
+        subtotal = Decimal("0")
+        tax_total = Decimal("0")
+        for line in lines:
+            product = product_by_id[line["product_id"]]
+            unit_price = Decimal(
+                str(
+                    product["sale_price_per_kg"]
+                    if line["unit"] == "KG"
+                    else product["sale_price_per_lb"]
+                    if line["unit"] == "LB"
+                    else product["sale_price"]
+                )
+            )
+            line_subtotal = unit_price * Decimal(str(line["quantity"]))
+            line_tax = (
+                line_subtotal * Decimal(str(product.get("vat_rate") or 0)) / Decimal("100")
+            ).quantize(Decimal("0.01"))
+            subtotal += line_subtotal
+            tax_total += line_tax
+            line_amounts.append((unit_price, line_subtotal, line_tax))
         line_details = [
             {
                 "Código": product_by_id[line["product_id"]]["code"],
                 "Producto": product_by_id[line["product_id"]]["name"],
-                "Cantidad": line["quantity"],
-                "Precio unitario": money(product_by_id[line["product_id"]]["sale_price"]),
-                "Existencia actual": product_by_id[line["product_id"]]["quantity"],
-                "Existencia después": (
-                    product_by_id[line["product_id"]]["quantity"] - line["quantity"]
-                ),
-                "Subtotal": money(
-                    Decimal(str(product_by_id[line["product_id"]]["sale_price"]))
-                    * line["quantity"]
-                ),
+                "Cantidad": f"{line['quantity']} {line['unit'].lower()}",
+                "Precio unitario": money(line_amounts[index][0]),
+                "Existencia actual": product_stock_label(product_by_id[line["product_id"]]),
+                "IVA": money(line_amounts[index][2]),
+                "Subtotal": money(line_amounts[index][1] + line_amounts[index][2]),
             }
-            for line in lines
+            for index, line in enumerate(lines)
         ]
-        subtotal = sum(
-            (
-                Decimal(str(product_by_id[line["product_id"]]["sale_price"]))
-                * line["quantity"]
-                for line in lines
-            ),
-            Decimal("0"),
-        )
         if Decimal(str(discount)) > subtotal:
             st.error("El descuento supera el subtotal de la venta.")
             return
+        total = subtotal + tax_total - Decimal(str(discount))
         sale_payload = {
             "customer_id": customer_map.get(customer),
             "payment_method": payment,
@@ -2041,8 +2459,9 @@ def sales_page():
         request_confirmation(
             "Revisar venta",
             f"Confirma la venta para {customer}: {len(lines)} producto(s), "
-            f"subtotal {money(subtotal)}, descuento {money(discount)} y total "
-            f"{money(subtotal - Decimal(str(discount)))}. Al confirmar se descontarán "
+            f"subtotal {money(subtotal)}, IVA {money(tax_total)}, "
+            f"descuento {money(discount)} y total {money(total)}. "
+            "Al confirmar se descontarán "
             "las existencias.",
             "create_sale",
             {
@@ -2167,10 +2586,9 @@ def purchases_page():
     can_create_new_products = st.session_state.get("user", {}).get("role") == "ADMIN_TOTAL"
     if can_create_new_products:
         st.info(
-            "Puedes registrar productos nuevos aquí. Se agregarán al catálogo con existencias "
-            "en cero; el inventario aumentará al confirmar la recepción."
+            "Combina productos nuevos y existentes en una compra; el inventario aumentará "
+            "al confirmar su recepción."
         )
-    product_line_controls("purchase")
     supplier_map = {s["name"]: s["id"] for s in suppliers}
     supplier = st.selectbox(
         "Proveedor (opcional)",
@@ -2178,10 +2596,27 @@ def purchases_page():
         key="purchase-supplier",
     )
     invoice = st.text_input("Número de factura", key="purchase-invoice")
+    if can_create_new_products and st.button(
+        "Agregar productos",
+        type="primary",
+        icon=":material/add:",
+        key="open-purchase-product-dialog",
+    ):
+        st.session_state["purchase_product_modal_id"] = str(uuid.uuid4())
+    modal_id = st.session_state.get("purchase_product_modal_id")
+    if can_create_new_products and modal_id:
+        add_purchase_products_dialog(
+            modal_id,
+            categories,
+            products,
+            supplier_map.get(supplier),
+            invoice.strip(),
+        )
+    product_line_controls("purchase")
     lines = purchase_line_editor(
         products,
         categories,
-        allow_new_products=can_create_new_products,
+        allow_new_products=False,
     )
     submitted = st.button(
         "Registrar compra",
@@ -2287,7 +2722,10 @@ def purchases_page():
                         details=[
                             {
                                 "Producto": item["product"],
-                                "Cantidad por recibir": item["pending_quantity"],
+                                "Cantidad por recibir": (
+                                    f"{item['pending_quantity']} "
+                                    f"{str(item.get('unit') or 'UNIDAD').lower()}"
+                                ),
                                 "Costo unitario": money(item["unit_cost"]),
                             }
                             for item in detail["items"]
@@ -2310,20 +2748,24 @@ def invoice_document(kind: str, data: dict) -> str:
     date = str(data.get("created_at") or "")
     rows = []
     for item in data.get("items", []):
-        quantity = int(item["quantity"])
+        quantity = Decimal(str(item["quantity"]))
+        unit = str(item.get("unit") or "UNIDAD").lower()
         unit_price = Decimal(str(item.get("unit_price", item.get("unit_cost", 0))))
         line_total = Decimal(str(item.get("subtotal", unit_price * quantity)))
+        tax_amount = Decimal(str(item.get("tax_amount", 0)))
         code = f"<small>{escape(str(item['code']))}</small>" if item.get("code") else ""
         rows.append(
             "<tr>"
             f"<td>{escape(str(item['product']))}{code}</td>"
-            f"<td class='number'>{quantity}</td>"
+            f"<td class='number'>{quantity:g} {escape(unit)}</td>"
             f"<td class='number'>{money(unit_price)}</td>"
-            f"<td class='number'>{money(line_total)}</td>"
+            f"<td class='number'>{money(tax_amount)}</td>"
+            f"<td class='number'>{money(line_total + tax_amount)}</td>"
             "</tr>"
         )
     totals = (
         f"<p><span>Subtotal</span><strong>{money(data['subtotal'])}</strong></p>"
+        f"<p><span>IVA</span><strong>{money(data.get('tax_total', 0))}</strong></p>"
         f"<p><span>Descuento</span><strong>{money(data['discount'])}</strong></p>"
         if is_sale
         else ""
@@ -2391,7 +2833,8 @@ def invoice_document(kind: str, data: dict) -> str:
       <p>{escape(str(party))}</p></div><div><div class="eyebrow">Estado</div>
       <p>{escape(str(data['status']))}</p></div></section>
     <table><thead><tr><th>Producto</th><th class="number">Cantidad</th>
-      <th class="number">Valor unitario</th><th class="number">Importe</th></tr></thead>
+      <th class="number">Valor unitario</th><th class="number">IVA</th>
+      <th class="number">Importe</th></tr></thead>
       <tbody>{''.join(rows)}</tbody></table>
     <section class="totals">{totals}
       <p class="grand-total"><span>Total</span><strong>{money(data['total'])}</strong></p>
@@ -2410,9 +2853,12 @@ def render_sale_invoice(sale: dict, key_prefix: str) -> None:
             {
                 "Código": item["code"],
                 "Producto": item["product"],
-                "Cantidad": item["quantity"],
+                "Cantidad": f"{item['quantity']} {str(item.get('unit') or 'UNIDAD').lower()}",
                 "Precio unitario": money(item["unit_price"]),
-                "Subtotal": money(item["subtotal"]),
+                "IVA": money(item.get("tax_amount", 0)),
+                "Subtotal": money(
+                    Decimal(str(item["subtotal"])) + Decimal(str(item.get("tax_amount", 0)))
+                ),
             }
             for item in sale["items"]
         ],
@@ -2521,7 +2967,10 @@ def invoices_page():
                     [
                         {
                             "Producto": item["product"],
-                            "Cantidad": item["quantity"],
+                            "Cantidad": (
+                                f"{item['quantity']} "
+                                f"{str(item.get('unit') or 'UNIDAD').lower()}"
+                            ),
                             "Costo unitario": money(item["unit_cost"]),
                             "Subtotal": money(
                                 Decimal(str(item["unit_cost"])) * item["quantity"]
